@@ -1,0 +1,20 @@
+{
+  "CC0": {
+    "name": "Creative Commons Zero 1.0 Universal",
+    "commercialUseAllowed": true,
+    "attributionRequired": false,
+    "url": "https://creativecommons.org/publicdomain/zero/1.0/"
+  },
+  "MIT": {
+    "name": "MIT License",
+    "commercialUseAllowed": true,
+    "attributionRequired": true,
+    "url": "https://opensource.org/licenses/MIT"
+  },
+  "Roblox_Creator_Store_Free": {
+    "name": "Roblox Creator Store Free Asset Terms",
+    "commercialUseAllowed": true,
+    "attributionRequired": false,
+    "url": "https://en.help.roblox.com/hc/en-us/articles/115004647846"
+  }
+}

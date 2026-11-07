@@ -1,0 +1,44 @@
+appId: ai.bloxbot.desktop
+productName: BloxBot
+directories:
+  output: release
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+  - "!node_modules/**"
+npmRebuild: false
+asar: true
+extraResources:
+  - from: asset_manager
+    to: asset_manager
+    filter:
+      - "**/*.py"
+      - requirements.txt
+  - from: setup.bat
+    to: setup.bat
+  - from: start.bat
+    to: start.bat
+mac:
+  category: public.app-category.developer-tools
+  icon: electron/icons/icon.icns
+  hardenedRuntime: true
+  artifactName: BloxBot-${version}-mac.${ext}
+  target:
+    - dmg
+    - zip
+win:
+  icon: electron/icons/icon.ico
+  artifactName: BloxBot-Setup-${version}.${ext}
+  target:
+    - nsis
+linux:
+  category: Development
+  icon: electron/icons/icon.png
+  artifactName: BloxBot-${version}-linux-amd64.${ext}
+  target:
+    - deb
+publish:
+  provider: github
+  owner: paralov
+  repo: app-bloxbot-ai

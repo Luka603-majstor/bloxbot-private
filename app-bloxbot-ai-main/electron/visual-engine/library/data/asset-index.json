@@ -1,0 +1,32 @@
+[
+  {
+    "id": "asset_curb_01",
+    "name": "Modular Concrete Curb",
+    "category": "roads",
+    "format": "glb",
+    "license": "CC0",
+    "author": "ambientCG",
+    "dimensionsStuds": [2, 0.6, 12],
+    "triangles": 48
+  },
+  {
+    "id": "asset_boulder_01",
+    "name": "Granite Moss Boulder",
+    "category": "nature",
+    "format": "glb",
+    "license": "CC0",
+    "author": "Poly Haven",
+    "dimensionsStuds": [6, 4.5, 5],
+    "triangles": 1420
+  },
+  {
+    "id": "asset_lamp_01",
+    "name": "Victorian Streetlamp",
+    "category": "props",
+    "format": "glb",
+    "license": "CC0",
+    "author": "BloxBot Builtin",
+    "dimensionsStuds": [3, 16, 3],
+    "triangles": 2200
+  }
+]

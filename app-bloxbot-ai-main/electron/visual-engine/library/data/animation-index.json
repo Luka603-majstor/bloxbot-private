@@ -1,0 +1,22 @@
+[
+  {
+    "id": "anim_r15_idle_alert",
+    "name": "R15 Combat Idle Alert",
+    "category": "animations",
+    "targetRig": "R15",
+    "loop": true,
+    "duration": 2.4,
+    "license": "CC0",
+    "author": "BloxBot Community"
+  },
+  {
+    "id": "anim_r15_natural_walk",
+    "name": "R15 Natural Stride Walk",
+    "category": "animations",
+    "targetRig": "R15",
+    "loop": true,
+    "duration": 1.1,
+    "license": "CC0",
+    "author": "BloxBot Community"
+  }
+]

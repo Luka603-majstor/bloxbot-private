@@ -1,0 +1,29 @@
+[
+  {
+    "id": "mat_stone_brick_01",
+    "name": "Chiseled Medieval Stone Wall",
+    "category": "materials",
+    "roughness": 0.85,
+    "metalness": 0.0,
+    "license": "CC0",
+    "author": "Poly Haven"
+  },
+  {
+    "id": "mat_asphalt_cracked_01",
+    "name": "Weathered Roadway Asphalt",
+    "category": "roads",
+    "roughness": 0.9,
+    "metalness": 0.05,
+    "license": "CC0",
+    "author": "Poly Haven"
+  },
+  {
+    "id": "mat_oak_parquet_01",
+    "name": "Architectural Oak Parquet Flooring",
+    "category": "materials",
+    "roughness": 0.35,
+    "metalness": 0.0,
+    "license": "CC0",
+    "author": "ambientCG"
+  }
+]

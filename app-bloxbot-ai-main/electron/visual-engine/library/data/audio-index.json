@@ -1,0 +1,20 @@
+[
+  {
+    "id": "aud_wind_pines_loop",
+    "name": "Mountain Pine Wind Ambient Loop",
+    "category": "audio",
+    "type": "ambient_loop",
+    "duration": 45.0,
+    "license": "CC0",
+    "author": "ambientCG"
+  },
+  {
+    "id": "aud_city_distant_traffic",
+    "name": "Distant City Boulevard Traffic Ambience",
+    "category": "audio",
+    "type": "ambient_loop",
+    "duration": 60.0,
+    "license": "CC0",
+    "author": "Poly Haven"
+  }
+]

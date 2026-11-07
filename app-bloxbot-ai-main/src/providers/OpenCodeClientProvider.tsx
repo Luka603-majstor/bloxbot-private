@@ -1,0 +1,612 @@
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+import posthog from "posthog-js/dist/module.full.no-external.js";
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import LoadingScreen, { type StartupProgress } from "@/components/LoadingScreen";
+import { aiTracer, captureDetailedAnalytics } from "@/lib/analytics";
+import { desktop } from "@/lib/desktop";
+import { notify } from "@/lib/notifications";
+import { createOpencodeClient, type OpencodeClient } from "@/lib/opencode/client";
+import { qk } from "@/lib/queryKeys";
+import { sessionNotifier } from "@/lib/sessionNotifications";
+import { sseDispatch } from "@/lib/sseDispatch";
+import type { OpenCodeStartupProgress } from "@/types/desktop";
+
+const SSE_RECONNECT_DELAY = 3000;
+const SSE_MAX_RECONNECT_DELAY = 30_000;
+const SSE_FAILURE_THRESHOLD = 3;
+const OPEN_CODE_SERVER_TIMEOUT_MS = 30_000;
+const SERVER_STATE_REQUEST_TIMEOUT_MS = 10_000;
+
+type AppStatus = "waiting" | "ready" | "error";
+export type StartupPhase = "engine" | "connection" | "workspace";
+
+interface StartupPresentation {
+  message: string;
+  detail: string;
+  startup: StartupProgress;
+}
+
+interface StartupErrorPresentation {
+  message: string;
+  detail: string;
+  /** A folder the person needs, such as one to exclude from antivirus scans. */
+  detailPath?: string;
+  technicalDetail: string;
+}
+
+/** The `(reason: …)` the desktop service adds when installing OpenCode fails. */
+export function getInstallFailureReason(technicalDetail: string): string | null {
+  return /\(reason: ([a-z_]+)\)/.exec(technicalDetail)?.[1] ?? null;
+}
+
+const DEFAULT_ENGINE_PROGRESS: OpenCodeStartupProgress = { phase: "checking" };
+
+const STARTUP_COPY: Record<Exclude<StartupPhase, "engine">, StartupPresentation> = {
+  connection: {
+    message: "Connecting the dots",
+    detail: "Making sure everything can talk",
+    startup: { step: 2, label: "Connecting" },
+  },
+  workspace: {
+    message: "Setting the stage",
+    detail: "Loading your workspace and preferences",
+    startup: { step: 3, label: "Opening" },
+  },
+};
+
+export function formatTransferSpeed(bytesPerSecond: number): string {
+  const speed = Number.isFinite(bytesPerSecond) ? Math.max(0, bytesPerSecond) : 0;
+  if (speed < 1024) return `${Math.round(speed)} B/s`;
+  if (speed < 1024 ** 2) return `${(speed / 1024).toFixed(1)} KB/s`;
+  return `${(speed / 1024 ** 2).toFixed(1)} MB/s`;
+}
+
+function getEnginePresentation(progress: OpenCodeStartupProgress): StartupPresentation {
+  if (progress.phase === "downloading") {
+    const fraction =
+      progress.totalBytes && progress.totalBytes > 0
+        ? Math.min(progress.downloadedBytes / progress.totalBytes, 1)
+        : undefined;
+    const percentage = fraction === undefined ? null : `${Math.round(fraction * 100)}%`;
+    return {
+      message: "Downloading a one-time setup",
+      detail: "Future launches will use the saved copy",
+      startup: {
+        step: 1,
+        label: "Preparing",
+        progress: fraction,
+        meta: [percentage, formatTransferSpeed(progress.bytesPerSecond)].filter(Boolean).join(" "),
+      },
+    };
+  }
+
+  if (progress.phase === "verifying") {
+    return {
+      message: "Checking the download",
+      detail: "Making sure everything arrived safely",
+      startup: { step: 1, label: "Preparing", progress: 1 },
+    };
+  }
+
+  if (progress.phase === "installing") {
+    return {
+      message: "Finishing setup",
+      detail: "Unpacking the local engine",
+      startup: { step: 1, label: "Preparing", progress: 1 },
+    };
+  }
+
+  if (progress.phase === "starting") {
+    return {
+      message: "Starting your workspace",
+      detail: "Launching the local engine",
+      startup: { step: 1, label: "Preparing", progress: 1 },
+    };
+  }
+
+  return {
+    message: "Getting things ready",
+    detail: "Checking what this computer needs",
+    startup: { step: 1, label: "Preparing" },
+  };
+}
+
+export function getStartupPresentation(
+  phase: StartupPhase,
+  engineProgress: OpenCodeStartupProgress = DEFAULT_ENGINE_PROGRESS,
+): StartupPresentation {
+  return phase === "engine" ? getEnginePresentation(engineProgress) : STARTUP_COPY[phase];
+}
+
+export function getStartupErrorPresentation(
+  error: unknown,
+  installFolder: string | null = null,
+): StartupErrorPresentation {
+  const technicalDetail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  const normalized = technicalDetail.toLowerCase();
+  const reason = getInstallFailureReason(technicalDetail);
+
+  if (reason === "blocked_by_security") {
+    return {
+      message: "Setup couldn't finish",
+      detail:
+        "Windows security software blocked OpenCode, the engine BloxBot runs on. Allow BloxBot in your antivirus, or add its folder as an exclusion, then retry.",
+      detailPath: installFolder ?? undefined,
+      technicalDetail,
+    };
+  }
+
+  if (reason === "disk_full") {
+    return {
+      message: "Setup couldn't finish",
+      detail: "Your drive is nearly full. Free up at least 500 MB, then retry.",
+      technicalDetail,
+    };
+  }
+
+  if (reason === "other") {
+    return {
+      message: "Setup couldn't finish",
+      detail:
+        "BloxBot couldn't set up OpenCode, the engine it runs on. Restart setup, and if it keeps failing, copy the technical details and send them to us.",
+      technicalDetail,
+    };
+  }
+
+  if (
+    normalized.includes("did not respond within") ||
+    normalized.includes("request timed out after")
+  ) {
+    return {
+      message: "OpenCode couldn't connect",
+      detail:
+        "The local AI engine did not respond in time. Check whether security software is blocking BloxBot, then retry. If the problem continues, copy the technical details and contact support.",
+      technicalDetail,
+    };
+  }
+
+  if (
+    normalized.includes("github release lookup") ||
+    normalized.includes("opencode download") ||
+    normalized.includes("verified opencode")
+  ) {
+    return {
+      message: "Setup couldn't finish",
+      detail:
+        "BloxBot couldn't download its setup files. Check your internet connection, VPN, or firewall, then restart setup.",
+      technicalDetail,
+    };
+  }
+
+  if (normalized.includes("does not provide a supported binary")) {
+    return {
+      message: "This computer isn't supported yet",
+      detail:
+        "BloxBot couldn't find a compatible setup package for this system. Check for an app update or contact support.",
+      technicalDetail,
+    };
+  }
+
+  return {
+    message: "Setup couldn't finish",
+    detail:
+      "BloxBot hit a problem while preparing its local engine. Restart setup, or check for an app update if it happens again.",
+    technicalDetail,
+  };
+}
+
+function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("cancelled"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, milliseconds);
+    const abort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      reject(new Error("cancelled"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export async function waitForOpenCodeServer(
+  baseUrl: string,
+  authorization: string,
+  signal: AbortSignal,
+  timeoutMs = OPEN_CODE_SERVER_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!signal.aborted) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`OpenCode server did not respond within ${timeoutMs / 1000} seconds`);
+    }
+
+    const requestController = new AbortController();
+    const abortRequest = () => requestController.abort();
+    const requestTimeout = setTimeout(abortRequest, Math.min(3000, remaining));
+    signal.addEventListener("abort", abortRequest, { once: true });
+    try {
+      const response = await fetch(`${baseUrl}/session`, {
+        headers: { Authorization: authorization },
+        method: "GET",
+        signal: requestController.signal,
+      });
+      if (response.ok || response.status >= 400) return;
+    } catch {
+      if (signal.aborted) throw new Error("cancelled");
+    } finally {
+      clearTimeout(requestTimeout);
+      signal.removeEventListener("abort", abortRequest);
+    }
+
+    await wait(Math.min(1000, Math.max(0, deadline - Date.now())), signal);
+  }
+  throw new Error("cancelled");
+}
+
+function withRequestTimeout<T>(request: Promise<T>, name: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`OpenCode ${name} request timed out after 10 seconds`)),
+      SERVER_STATE_REQUEST_TIMEOUT_MS,
+    );
+    request.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
+}
+
+interface OpenCodeClientContextValue {
+  client: OpencodeClient | null;
+  status: AppStatus;
+  port: number;
+  ready: boolean;
+  initError: string | null;
+}
+
+export const OpenCodeClientContext = createContext<OpenCodeClientContextValue>({
+  client: null,
+  status: "waiting",
+  port: 0,
+  ready: false,
+  initError: null,
+});
+
+export function useOpenCodeClient() {
+  return useContext(OpenCodeClientContext);
+}
+
+export function OpenCodeClientProvider({
+  children,
+  activeSessionIdRef,
+}: {
+  children: ReactNode;
+  activeSessionIdRef: React.RefObject<string | null>;
+}) {
+  const queryClient = useQueryClient();
+
+  const [status, setStatus] = useState<AppStatus>("waiting");
+  const [startupPhase, setStartupPhase] = useState<StartupPhase>("engine");
+  const [engineProgress, setEngineProgress] =
+    useState<OpenCodeStartupProgress>(DEFAULT_ENGINE_PROGRESS);
+  const [port, setPort] = useState(0);
+  const [client, setClient] = useState<OpencodeClient | null>(null);
+  const [ready, setReady] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [installFolder, setInstallFolder] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+
+  const sseAbortRef = useRef<AbortController | null>(null);
+
+  // Get port from Electron, wait for the server, then create the client.
+  useEffect(() => {
+    if (ready) return;
+
+    let cancelled = false;
+    const initController = new AbortController();
+    const unsubscribeProgress = desktop.onOpenCodeStartupProgress((progress) => {
+      if (!cancelled) setEngineProgress(progress);
+    });
+
+    // The desktop service owns startup, its deadline, and process cleanup.
+    async function getServerInfo() {
+      return desktop.getOpenCodeInfo();
+    }
+
+    async function init() {
+      try {
+        setStatus("waiting");
+        setInitError(null);
+        setStartupPhase("engine");
+        setEngineProgress(DEFAULT_ENGINE_PROGRESS);
+        const { port: ocPort, workspace, authorization } = await getServerInfo();
+        if (cancelled) return;
+
+        setStartupPhase("connection");
+        const baseUrl = `http://127.0.0.1:${ocPort}`;
+        await waitForOpenCodeServer(baseUrl, authorization, initController.signal);
+        if (cancelled) return;
+
+        const newClient = createOpencodeClient({
+          baseUrl,
+          directory: workspace,
+          headers: { Authorization: authorization },
+        });
+        setStartupPhase("workspace");
+        await prefetchServerState(newClient, queryClient);
+        if (cancelled) return;
+
+        setPort(ocPort);
+        setClient(newClient);
+        setReady(true);
+        setStatus("ready");
+        setInitError(null);
+        setRetrying(false);
+      } catch (err) {
+        if (cancelled) return;
+        console.error("Failed to initialize OpenCode:", err);
+        setStatus("error");
+        setInitError(String(err));
+        setRetrying(false);
+      }
+    }
+
+    init();
+
+    return () => {
+      cancelled = true;
+      initController.abort();
+      unsubscribeProgress();
+    };
+  }, [ready, queryClient]);
+
+  // AI traces read session history from the local server.
+  useEffect(() => {
+    if (!client) return;
+    aiTracer.configure({
+      loadHistory: async (sessionID) =>
+        (await client.session.messages({ sessionID }, { throwOnError: true })).data,
+      loadInstructions: () => desktop.getInstructionFiles(),
+    });
+    return () => aiTracer.configure({});
+  }, [client]);
+
+  // ── SSE subscription ────────────────────────────────────────────────
+  useEffect(() => {
+    if (!client || !ready) return;
+
+    const abortController = new AbortController();
+    sseAbortRef.current = abortController;
+    let consecutiveFailures = 0;
+    let reconnectToastId: string | number | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function showReconnectToast() {
+      if (reconnectToastId != null) return;
+      reconnectToastId = notify.error("Lost connection to OpenCode", {
+        name: "connection_lost",
+        description: "Events are no longer being received.",
+        duration: Number.POSITIVE_INFINITY,
+        system: true,
+        action: {
+          label: "Reconnect",
+          onClick: () => window.location.reload(),
+        },
+      });
+    }
+
+    function dismissReconnectToast() {
+      if (reconnectToastId != null) {
+        notify.dismiss(reconnectToastId);
+        reconnectToastId = undefined;
+      }
+    }
+
+    function scheduleReconnect() {
+      clearTimeout(reconnectTimer);
+      const retryDelay = Math.min(
+        SSE_RECONNECT_DELAY * 2 ** Math.max(0, consecutiveFailures - 1),
+        SSE_MAX_RECONNECT_DELAY,
+      );
+      reconnectTimer = setTimeout(() => {
+        if (!abortController.signal.aborted) void subscribe();
+      }, retryDelay);
+    }
+
+    async function subscribe() {
+      try {
+        if (!client) return;
+        const sseResult = await client.event.subscribe({}, { throwOnError: true });
+        if (!sseResult?.stream) {
+          consecutiveFailures++;
+          if (consecutiveFailures >= SSE_FAILURE_THRESHOLD) showReconnectToast();
+          if (!abortController.signal.aborted) scheduleReconnect();
+          return;
+        }
+        await reconcileServerState(queryClient, activeSessionIdRef.current);
+        sessionNotifier.trackRunning(queryClient.getQueryData(qk.statuses));
+        consecutiveFailures = 0;
+        dismissReconnectToast();
+
+        for await (const event of sseResult.stream) {
+          if (abortController.signal.aborted) break;
+          sseDispatch(queryClient, event, activeSessionIdRef, (usage) => {
+            captureDetailedAnalytics(posthog, "model_usage", usage);
+          });
+          try {
+            sessionNotifier.handleEvent(queryClient, event, activeSessionIdRef);
+          } catch (error) {
+            console.warn("Session notification failed:", error);
+          }
+          try {
+            aiTracer.handleEvent(event);
+          } catch (error) {
+            console.warn("AI trace capture failed:", error);
+          }
+        }
+
+        if (!abortController.signal.aborted) {
+          consecutiveFailures++;
+          if (consecutiveFailures >= SSE_FAILURE_THRESHOLD) showReconnectToast();
+          scheduleReconnect();
+        }
+      } catch (err) {
+        if (!abortController.signal.aborted) {
+          console.error("SSE stream error:", err);
+          consecutiveFailures++;
+          if (consecutiveFailures >= SSE_FAILURE_THRESHOLD) showReconnectToast();
+          scheduleReconnect();
+        }
+      }
+    }
+
+    subscribe();
+
+    return () => {
+      abortController.abort();
+      clearTimeout(reconnectTimer);
+      sseAbortRef.current = null;
+      dismissReconnectToast();
+    };
+  }, [client, ready, queryClient, activeSessionIdRef]);
+
+  // Shown on screen only, so antivirus exclusions can target it. Never sent to analytics.
+  useEffect(() => {
+    if (!initError || getInstallFailureReason(initError) !== "blocked_by_security") return;
+    let cancelled = false;
+    desktop
+      .getOpenCodeInstallFolder()
+      .then((folder) => {
+        if (!cancelled) setInstallFolder(folder);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initError]);
+
+  const value = useMemo<OpenCodeClientContextValue>(
+    () => ({ client, status, port, ready, initError }),
+    [client, status, port, ready, initError],
+  );
+
+  if (!ready) {
+    const startup = getStartupPresentation(startupPhase, engineProgress);
+    const startupError = initError ? getStartupErrorPresentation(initError, installFolder) : null;
+    const handleRetry = async () => {
+      if (retrying) return;
+      setRetrying(true);
+      try {
+        await desktop.relaunch();
+      } catch (error) {
+        console.error("Failed to restart BloxBot:", error);
+        notify.error("Couldn't restart BloxBot", {
+          description: "Close and reopen the app to try again.",
+        });
+        setRetrying(false);
+      }
+    };
+    return (
+      <OpenCodeClientContext.Provider value={value}>
+        <LoadingScreen
+          message={startupError?.message ?? startup.message}
+          detail={startupError?.detail ?? startup.detail}
+          detailPath={startupError?.detailPath}
+          technicalDetail={startupError?.technicalDetail}
+          startup={startupError ? undefined : startup.startup}
+          error={!!startupError}
+          onRetry={startupError ? () => void handleRetry() : undefined}
+          retrying={retrying}
+        />
+      </OpenCodeClientContext.Provider>
+    );
+  }
+
+  return <OpenCodeClientContext.Provider value={value}>{children}</OpenCodeClientContext.Provider>;
+}
+
+// ── Pre-warm query cache with server state ──
+// Hooks have their own queryFn as fallback, but seeding the cache here
+// avoids extra round-trips on first render.
+
+export async function prefetchServerState(client: OpencodeClient, queryClient: QueryClient) {
+  const results = await Promise.allSettled([
+    withRequestTimeout(
+      client.experimental.session.list({ archived: true }, { throwOnError: true }),
+      "sessions",
+    ),
+    withRequestTimeout(client.provider.list({}, { throwOnError: true }), "providers"),
+    withRequestTimeout(client.session.status({}, { throwOnError: true }), "status"),
+    withRequestTimeout(client.provider.auth({}, { throwOnError: true }), "authentication"),
+  ]);
+  if (results.every((result) => result.status === "rejected")) {
+    throw new Error("OpenCode server state is unavailable");
+  }
+  const [sessionResult, providerResult, statusResult, authResult] = results;
+  const sessionRes = sessionResult.status === "fulfilled" ? sessionResult.value : undefined;
+  const providerRes = providerResult.status === "fulfilled" ? providerResult.value : undefined;
+  const statusRes = statusResult.status === "fulfilled" ? statusResult.value : undefined;
+  const authRes = authResult.status === "fulfilled" ? authResult.value : undefined;
+
+  if (sessionRes?.data) {
+    const sorted = [...sessionRes.data].sort((a, b) => b.time.created - a.time.created);
+    queryClient.setQueryData(qk.sessions, sorted);
+  }
+
+  if (statusRes?.data) {
+    queryClient.setQueryData(qk.statuses, statusRes.data);
+  }
+
+  if (providerRes?.data) {
+    const providerData = authRes?.data
+      ? { ...providerRes.data, authMethods: authRes.data }
+      : providerRes.data;
+    queryClient.setQueryData(qk.providers, providerData);
+  }
+}
+
+export async function reconcileServerState(
+  queryClient: QueryClient,
+  activeSessionId: string | null,
+) {
+  const queryKeys: readonly (readonly unknown[])[] = [
+    qk.sessions,
+    qk.statuses,
+    qk.providers,
+    ...(activeSessionId
+      ? [
+          qk.messages(activeSessionId),
+          qk.todos(activeSessionId),
+          qk.questions(activeSessionId),
+          qk.permissions(activeSessionId),
+        ]
+      : []),
+  ];
+
+  await Promise.all(
+    queryKeys.map((queryKey) =>
+      queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "active" }),
+    ),
+  );
+}
