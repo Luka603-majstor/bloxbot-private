@@ -1,6 +1,6 @@
 import { Paperclip, Plus } from "lucide-react";
 import posthog from "posthog-js/dist/module.full.no-external.js";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import GoalPill from "@/components/GoalPill";
 import ModelStatusBadge from "@/components/ModelStatusBadge";
 import PromptEditor, { type PromptEditorHandle } from "@/components/PromptEditor";
@@ -23,7 +23,12 @@ import { useIsBusy } from "@/hooks/useSessionStatuses";
 import { analyticsProperties } from "@/lib/analytics";
 import { OBJECT_DRAG_NAME_TYPE, OBJECT_DRAG_TYPE } from "@/lib/explorer";
 import { notify } from "@/lib/notifications";
-import { splitModelKey } from "@/lib/splitModelKey";
+import {
+  nextQueuedPrompt,
+  promptQueueReducer,
+  type QueuedPrompt,
+} from "@/lib/promptQueue";
+import { AUTO_MODEL_KEY, splitModelKey } from "@/lib/splitModelKey";
 import { useActiveSession } from "@/providers/ActiveSessionProvider";
 import { useExplorerReference } from "@/providers/ExplorerReferenceProvider";
 import { usePreferences } from "@/providers/PreferencesProvider";
@@ -42,6 +47,8 @@ interface ImageAttachment {
 const ACCEPTED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_IMAGE_SIZE = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS = 5;
+const MAX_QUEUED_PROMPTS = 20;
+const MAX_QUEUED_IMAGE_DATA_LENGTH = 32 * 1024 * 1024;
 
 let attachmentCounter = 0;
 
@@ -307,6 +314,8 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
 
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [promptQueue, dispatchPromptQueue] = useReducer(promptQueueReducer, []);
+  const [queuePumpTick, setQueuePumpTick] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isDraggingObject, setIsDraggingObject] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -322,10 +331,13 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const dragCounterRef = useRef(0);
   const rejectTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const previousSessionRef = useRef(activeSessionId);
+  const queuedPromptIdRef = useRef<string | null>(null);
+  const queueCounterRef = useRef(0);
   const failedSendRef = useRef<{
     sessionId: string | null;
     text: string;
     attachments: ImageAttachment[];
+    fromQueue: boolean;
   } | null>(null);
   const sendMessage = useSendMessage({
     onError: (error) => {
@@ -333,6 +345,7 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
       failedSendRef.current = null;
       if (!failed || activeSessionIdRef.current !== failed.sessionId) return;
       notify.error("Message not sent", { description: error.message });
+      if (failed.fromQueue) return;
       if (failed.text) promptEditorRef.current?.insertText(failed.text);
       setAttachments((current) => {
         const currentIds = new Set(current.map((attachment) => attachment.id));
@@ -341,6 +354,57 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
       });
     },
   });
+
+  useEffect(() => {
+    if (
+      !activeSessionId ||
+      isBusy ||
+      sendMessage.isPending ||
+      queuedPromptIdRef.current !== null
+    ) {
+      return;
+    }
+    const queued = nextQueuedPrompt(promptQueue, activeSessionId);
+    if (!queued) return;
+    queuedPromptIdRef.current = queued.id;
+    dispatchPromptQueue({ type: "start", id: queued.id });
+    failedSendRef.current = {
+      sessionId: queued.sessionID,
+      text: queued.text,
+      attachments: (queued.images ?? []).map((image) => ({
+        id: `queued-${queued.id}-${image.filename}`,
+        dataUrl: image.url,
+        mime: image.mime,
+        filename: image.filename,
+      })),
+      fromQueue: true,
+    };
+    void sendMessage
+      .mutateAsync({
+        text: queued.text,
+        images: queued.images,
+        studioTargetReference: queued.studioTargetReference,
+      })
+      .then(() => dispatchPromptQueue({ type: "sent", id: queued.id }))
+      .catch((error: unknown) =>
+        dispatchPromptQueue({
+          type: "failed",
+          id: queued.id,
+          error: error instanceof Error ? error.message : "The queued prompt failed.",
+        }),
+      )
+      .finally(() => {
+        if (queuedPromptIdRef.current === queued.id) queuedPromptIdRef.current = null;
+        setQueuePumpTick((tick) => tick + 1);
+      });
+  }, [
+    activeSessionId,
+    isBusy,
+    promptQueue,
+    queuePumpTick,
+    sendMessage.isPending,
+    sendMessage.mutateAsync,
+  ]);
 
   useEffect(() => {
     if (previousSessionRef.current === activeSessionId) return;
@@ -522,6 +586,51 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
     return entries;
   }, [allModels, connectedProviders, hiddenModels, modelSearch]);
 
+  function queueCurrentPrompt() {
+    const editorText = promptEditorRef.current?.getText() ?? text;
+    const trimmed = editorText.trim();
+    if (!activeSessionId || (!trimmed && attachments.length === 0)) return;
+    const sessionQueue = promptQueue.filter((prompt) => prompt.sessionID === activeSessionId);
+    if (sessionQueue.length >= MAX_QUEUED_PROMPTS) {
+      notify.error("Prompt queue is full", {
+        description: `You can queue up to ${MAX_QUEUED_PROMPTS} prompts per chat.`,
+      });
+      return;
+    }
+    const images = attachments.map((attachment) => ({
+      mime: attachment.mime,
+      url: attachment.dataUrl,
+      filename: attachment.filename,
+    }));
+    const queuedImageSize = sessionQueue.reduce(
+      (total, prompt) =>
+        total + (prompt.images ?? []).reduce((size, image) => size + image.url.length, 0),
+      0,
+    );
+    const addedImageSize = images.reduce((size, image) => size + image.url.length, 0);
+    if (queuedImageSize + addedImageSize > MAX_QUEUED_IMAGE_DATA_LENGTH) {
+      notify.error("Queued images exceed the memory limit", {
+        description: "Send large images directly or remove some queued image attachments.",
+      });
+      return;
+    }
+
+    queueCounterRef.current += 1;
+    const queued: QueuedPrompt = {
+      id: `prompt-${Date.now()}-${queueCounterRef.current}`,
+      sessionID: activeSessionId,
+      text: trimmed || " ",
+      ...(images.length > 0 ? { images } : {}),
+      studioTargetReference,
+      enqueuedAt: Date.now(),
+      status: "queued",
+    };
+    dispatchPromptQueue({ type: "enqueue", prompt: queued });
+    setText("");
+    setAttachments([]);
+    promptEditorRef.current?.clear();
+  }
+
   function handleSubmit() {
     const editorText = promptEditorRef.current?.getText() ?? text;
     const trimmed = editorText.trim();
@@ -548,11 +657,15 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
       promptEditorRef.current?.clear();
       return;
     }
-    if (isBusy) return;
+    if (isBusy) {
+      queueCurrentPrompt();
+      return;
+    }
     failedSendRef.current = {
       sessionId: activeSessionId,
       text: submittedText,
       attachments: submittedAttachments,
+      fromQueue: false,
     };
     setText("");
     setAttachments([]);
@@ -565,6 +678,7 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
   function handleModelClick(model: ModelInfo) {
     const fullId = `${model.providerId}/${model.id}`;
     setSelectedModel(fullId);
+    setSelectedVariant(null);
     setShowModelPicker(false);
     setModelSearch("");
   }
@@ -572,7 +686,10 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const [selectedProviderId, selectedModelId] = selectedModel
     ? splitModelKey(selectedModel)
     : [undefined, undefined];
-  const modelDisplay = selectedModelId
+  const autoModelSelected = selectedModel === null || selectedModel === AUTO_MODEL_KEY;
+  const modelDisplay = autoModelSelected
+    ? "Auto · BloxBot"
+    : selectedModelId
     ? (allModels.find(
         (model) => model.providerId === selectedProviderId && model.id === selectedModelId,
       )?.name ?? selectedModelId)
@@ -758,6 +875,17 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
                     placeholder="Search models..."
                   />
                   <div className="min-h-0 flex-1 overflow-y-auto p-1">
+                    <MenuItem
+                      checked={autoModelSelected}
+                      onClick={() => {
+                        setSelectedModel(AUTO_MODEL_KEY);
+                        setSelectedVariant(null);
+                        setShowModelPicker(false);
+                        setModelSearch("");
+                      }}
+                    >
+                      Auto · BloxBot chooses and safely retries compatible models
+                    </MenuItem>
                     {modelsByProvider.map(([id, group]) => renderProviderGroup(id, group))}
                     {modelsByProvider.length === 0 && (
                       <MenuLabel className="text-center">
@@ -815,13 +943,70 @@ function ChatInput({ onOpenSettings }: { onOpenSettings?: () => void }) {
                 </Popover>
               )}
             </div>
-            <SendButton
-              text={text}
-              hasAttachments={attachments.length > 0}
-              isBusy={isBusy}
-              onSend={handleSubmit}
-            />
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={queueCurrentPrompt}
+                disabled={(!text.trim() && attachments.length === 0) || !activeSessionId}
+                className="flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-30"
+                title="Add prompt to the FIFO queue"
+              >
+                <Plus aria-hidden="true" size={13} />
+                Queue
+              </button>
+              <SendButton
+                text={text}
+                hasAttachments={attachments.length > 0}
+                isBusy={isBusy}
+                onSend={handleSubmit}
+              />
+            </div>
           </div>
+          {promptQueue.some((prompt) => prompt.sessionID === activeSessionId) ? (
+            <div className="border-t border-border/50 px-3 py-2" aria-live="polite">
+              <p className="mb-1 text-[10px] font-medium text-muted-foreground">
+                Prompt queue · FIFO · {promptQueue.filter((prompt) => prompt.sessionID === activeSessionId).length}/
+                {MAX_QUEUED_PROMPTS}
+              </p>
+              <ol className="space-y-1">
+                {promptQueue
+                  .filter((prompt) => prompt.sessionID === activeSessionId)
+                  .map((prompt) => (
+                    <li key={prompt.id} className="flex min-w-0 items-center gap-2 text-[10px]">
+                      <span className="min-w-0 flex-1 truncate">
+                        {prompt.status === "sending" ? "Sending" : prompt.status === "failed" ? "Failed" : "Queued"}:{" "}
+                        {prompt.text.trim().slice(0, 100)}
+                      </span>
+                      {prompt.status === "failed" ? (
+                        <button
+                          type="button"
+                          className="text-primary hover:underline"
+                          onClick={() => dispatchPromptQueue({ type: "retry", id: prompt.id })}
+                        >
+                          Retry
+                        </button>
+                      ) : null}
+                      {prompt.status !== "sending" ? (
+                        <button
+                          type="button"
+                          className="text-muted-foreground hover:text-foreground"
+                          onClick={() => dispatchPromptQueue({ type: "remove", id: prompt.id })}
+                          aria-label={`Remove queued prompt ${prompt.id}`}
+                        >
+                          Remove
+                        </button>
+                      ) : null}
+                      {prompt.error ? (
+                        <span className="sr-only">{prompt.error}</span>
+                      ) : null}
+                    </li>
+                  ))}
+              </ol>
+              <p className="mt-1 text-[9px] text-muted-foreground">
+                Queue is held in memory and is scoped to this chat; a failed item blocks later prompts until retried or removed.
+              </p>
+            </div>
+          ) : null}
         </div>
       </div>
 

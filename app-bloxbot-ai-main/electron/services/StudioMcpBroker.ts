@@ -17,14 +17,67 @@ import { access, mkdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Context, Data, Effect, Layer, Schedule } from "effect";
 
-import { checkToolPermission } from "../visual-engine/mcp/RobloxPermissions";
+import { checkToolPermission, sanitizeLogOutput } from "../visual-engine/mcp/RobloxPermissions";
 import { RobloxToolExecutor } from "../visual-engine/mcp/RobloxToolExecutor";
-import type { StudioMcpStatus } from "../../src/types/desktop";
+import {
+  planVisualScene,
+  visualScenePlanningTool,
+  VISUAL_SCENE_PLANNING_TOOL_NAME,
+} from "../visual-engine/VisualScenePlanningTool";
+import {
+  planVisualProduction,
+  visualProductionPlanningTool,
+  VISUAL_PRODUCTION_PLANNING_TOOL_NAME,
+} from "../visual-engine/VisualProductionPlanner";
+import {
+  planVisualGameProduction,
+  visualGameProductionWorkflowTool,
+  VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME,
+} from "../visual-engine/VisualGameProductionWorkflow";
+import {
+  ADVANCED_3D_MODELING_TOOL_NAME,
+  ASSET_SCRIPT_INSPECTION_TOOL_NAME,
+  assetScriptInspectionTool,
+  advanced3DModelingTool,
+  inspectAssetScriptsTool,
+  MODEL_GEOMETRY_VALIDATION_TOOL_NAME,
+  modelGeometryValidationTool,
+  planAdvanced3DModelTool,
+  validateModelGeometryTool,
+} from "../visual-engine/Advanced3DModelingTool";
+import {
+  analyzeVisualPerformance,
+  visualPerformanceAnalysisTool,
+  VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
+} from "../visual-engine/VisualPerformanceAnalyzer";
+import {
+  rankAssetSearchResults,
+  type RawAssetSearchResult,
+} from "../visual-engine/decision/AssetSearchRanker";
+import { mcpData } from "../studioQueries";
+import type {
+  AssetSearchCategory,
+  AssetSearchQuery,
+} from "../visual-engine/planner/VisualPlanTypes";
+import type { AssetTask, StudioMcpStatus } from "../../src/types/desktop";
+import {
+  BLENDER_ASSET_FEATURES,
+  BLENDER_ASSET_PROFILES,
+  BLENDER_ASSET_STYLES,
+  type BlenderAssetFeature,
+  type BlenderAssetProfile,
+  type BlenderAssetStyle,
+} from "../../src/lib/blenderAssetProfiles";
 import {
   resolveStudioMcpHelper,
   type StudioMcpHelper,
   type StudioMcpHelperProbe,
 } from "../studioMcpHelper";
+import {
+  LIVE_BLENDER_TOOL_PREFIX,
+  type LiveBlenderMcp,
+  type LiveBlenderStatus,
+} from "./BlenderMcpBridge";
 
 const LOOPBACK = "127.0.0.1";
 
@@ -89,6 +142,7 @@ export interface StudioMcpUpstream {
     args: Record<string, unknown>,
     options?: { signal?: AbortSignal },
   ): Promise<CallToolResult>;
+  serverGeneration?(): number;
   close(): Promise<void>;
   listTools(): Promise<{ tools: Tool[] }>;
   onToolsChanged(listener: () => void): void;
@@ -98,6 +152,86 @@ export interface StudioMcpUpstream {
   ready?(): Promise<unknown>;
   status?(): StudioMcpStatus;
 }
+
+const BLENDER_ASSET_TASK_ID = /^[a-f0-9]{32}$/;
+
+export interface LocalBlenderAssetRequest {
+  name: string;
+  profile: BlenderAssetProfile;
+  style?: BlenderAssetStyle;
+  width?: number;
+  height?: number;
+  depth?: number;
+  floors?: number;
+  format?: "glb" | "fbx" | "both";
+  seed?: number;
+  features?: BlenderAssetFeature[];
+}
+
+export interface LocalBlenderAssetTasks {
+  submit(request: LocalBlenderAssetRequest): Promise<AssetTask>;
+  get(taskId: string): Promise<AssetTask>;
+}
+
+const blenderAssetGenerationTool: Tool = {
+  name: "bloxbot_generate_blender_asset",
+  description:
+    "Queue a local Blender asset from a bounded profile specification. This runs BloxBot's trusted templates only; it does not execute Python supplied by the model, modify Roblox Studio, upload, or publish. The result remains local for review and explicit import.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["name", "profile"],
+    properties: {
+      name: { type: "string", minLength: 1, maxLength: 64 },
+        profile: { type: "string", enum: BLENDER_ASSET_PROFILES },
+        style: { type: "string", enum: BLENDER_ASSET_STYLES },
+      width: { type: "number", minimum: 4, maximum: 64 },
+      height: { type: "number", minimum: 4, maximum: 80 },
+      depth: { type: "number", minimum: 4, maximum: 64 },
+      floors: { type: "integer", minimum: 1, maximum: 12 },
+      format: { type: "string", enum: ["glb", "fbx", "both"] },
+      seed: { type: "integer", minimum: 0, maximum: 2_147_483_647 },
+      features: { type: "array", uniqueItems: true, maxItems: BLENDER_ASSET_FEATURES.length, items: {
+        type: "string",
+        enum: BLENDER_ASSET_FEATURES,
+      } },
+    },
+  },
+};
+
+const blenderAssetTaskStatusTool: Tool = {
+  name: "bloxbot_get_blender_asset_task",
+  description:
+    "Read the status and verified result of a local Blender asset task returned by bloxbot_generate_blender_asset.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["task_id"],
+    properties: {
+      task_id: { type: "string", pattern: "^[a-f0-9]{32}$" },
+    },
+  },
+};
+
+const blenderMcpConnectTool: Tool = {
+  name: "bloxbot_connect_live_blender",
+  description:
+    "Connect BloxBot to the user's already-running Blender MCP add-on. Uses the locally installed mcp-for-blender server in offline mode with its safe-code checks enabled and server telemetry disabled. Does not install software or start Blender; the add-on's separate telemetry consent remains user-controlled.",
+  inputSchema: { type: "object", additionalProperties: false, properties: {} },
+};
+
+const blenderMcpStatusTool: Tool = {
+  name: "bloxbot_live_blender_status",
+  description:
+    "Check whether BloxBot is connected to the live Blender MCP add-on and how many Blender tools were discovered.",
+  inputSchema: { type: "object", additionalProperties: false, properties: {} },
+};
+
+const blenderMcpDisconnectTool: Tool = {
+  name: "bloxbot_disconnect_live_blender",
+  description: "Close BloxBot's optional local Blender MCP connection.",
+  inputSchema: { type: "object", additionalProperties: false, properties: {} },
+};
 
 export interface StudioMcpBrokerService {
   readonly info: StudioMcpBrokerInfo;
@@ -151,9 +285,9 @@ class SdkStudioMcpUpstream implements StudioMcpUpstream {
     });
     let stderrTail = "";
     transport.stderr?.on("data", (chunk: Buffer | string) => {
-      const message = chunk.toString().trimEnd();
+      const message = sanitizeLogOutput(chunk.toString().trimEnd());
       if (!message) return;
-      process.stderr.write(`[studio-mcp] ${message}\n`);
+      process.stderr.write(`[studio-mcp] helper stderr received (${Buffer.byteLength(message)} bytes)\n`);
       stderrTail = `${stderrTail}\n${message}`.slice(-STDERR_TAIL_LENGTH);
     });
     const upstream = new SdkStudioMcpUpstream();
@@ -247,9 +381,9 @@ export function describeConnectFailure(
   if (helperSource) details.push(`helper_source: ${helperSource}`);
   if (exit?.code != null) details.push(`exit code ${exit.code}`);
   if (exit?.signal) details.push(`signal ${exit.signal}`);
-  const trimmed = stderr.trim().replace(/\s+/g, " ");
+  const trimmed = sanitizeLogOutput(stderr).trim().replace(/\s+/g, " ");
   if (trimmed) details.push(`stderr: ${trimmed}`);
-  const message = cause instanceof Error ? cause.message : String(cause);
+  const message = sanitizeLogOutput(cause instanceof Error ? cause.message : String(cause));
   return details.length > 0 ? `${message} (${details.join(", ")})` : message;
 }
 
@@ -292,6 +426,10 @@ export class StudioMcpConnection implements StudioMcpUpstream {
     return this.generation;
   }
 
+  serverGeneration(): number {
+    return this.generation;
+  }
+
   /** Makes one connection attempt, shared by everyone who asks while it runs. */
   attempt(): Promise<StudioMcpUpstream> {
     if (this.current) return Promise.resolve(this.current);
@@ -312,6 +450,7 @@ export class StudioMcpConnection implements StudioMcpUpstream {
         upstream.onClose?.(() => {
           if (this.current !== upstream) return;
           this.current = undefined;
+          this.generation += 1;
           this.lastError = new Error("Studio MCP helper closed");
           if (this.startupFinished) this.state = "unavailable";
         });
@@ -513,6 +652,187 @@ function isToolName(name: string, tool: string): boolean {
   return name === tool || name.endsWith(`_${tool}`) || name.endsWith(`-${tool}`);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseLocalBlenderAssetRequest(value: unknown): LocalBlenderAssetRequest {
+  if (!isRecord(value)) throw new Error("Asset input must be an object.");
+  const allowed = new Set([
+    "name",
+    "profile",
+    "style",
+    "width",
+    "height",
+    "depth",
+    "floors",
+    "format",
+    "seed",
+    "features",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) {
+    throw new Error("Asset input contains unsupported fields.");
+  }
+  if (
+    typeof value.name !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,62}[A-Za-z0-9]$|^[A-Za-z0-9]$/.test(value.name)
+  ) {
+    throw new Error("name must contain 1–64 safe filename characters.");
+  }
+  if (
+    typeof value.profile !== "string" ||
+    !BLENDER_ASSET_PROFILES.includes(value.profile as LocalBlenderAssetRequest["profile"])
+  ) {
+    throw new Error("Unsupported Blender asset profile.");
+  }
+  const request: LocalBlenderAssetRequest = { name: value.name, profile: value.profile as LocalBlenderAssetRequest["profile"] };
+  if (value.style !== undefined) {
+    if (
+      typeof value.style !== "string" ||
+      !BLENDER_ASSET_STYLES.includes(
+        value.style as NonNullable<LocalBlenderAssetRequest["style"]>,
+      )
+    ) {
+      throw new Error("Unsupported Blender asset style.");
+    }
+    request.style = value.style as LocalBlenderAssetRequest["style"];
+  }
+  const dimensions: Array<[keyof Pick<LocalBlenderAssetRequest, "width" | "height" | "depth">, number, number]> = [
+    ["width", 4, 64],
+    ["height", 4, 80],
+    ["depth", 4, 64],
+  ];
+  for (const [key, minimum, maximum] of dimensions) {
+    const dimension = value[key];
+    if (dimension !== undefined) {
+      if (typeof dimension !== "number" || !Number.isFinite(dimension) || dimension < minimum || dimension > maximum) {
+        throw new Error(`${key} must be a finite number between ${minimum} and ${maximum}.`);
+      }
+      request[key] = dimension;
+    }
+  }
+  if (value.floors !== undefined) {
+    if (!Number.isInteger(value.floors) || (value.floors as number) < 1 || (value.floors as number) > 12) {
+      throw new Error("floors must be an integer between 1 and 12.");
+    }
+    request.floors = value.floors as number;
+  }
+  if (value.seed !== undefined) {
+    if (!Number.isInteger(value.seed) || (value.seed as number) < 0 || (value.seed as number) > 2_147_483_647) {
+      throw new Error("seed must be an integer between 0 and 2147483647.");
+    }
+    request.seed = value.seed as number;
+  }
+  if (value.format !== undefined) {
+    if (value.format !== "glb" && value.format !== "fbx" && value.format !== "both") {
+      throw new Error("format must be glb, fbx, or both.");
+    }
+    request.format = value.format;
+  }
+  if (value.features !== undefined) {
+    if (
+      !Array.isArray(value.features) ||
+      value.features.length > BLENDER_ASSET_FEATURES.length ||
+      value.features.some(
+        (feature) =>
+          typeof feature !== "string" ||
+          !BLENDER_ASSET_FEATURES.includes(feature as (typeof BLENDER_ASSET_FEATURES)[number]),
+      ) ||
+      new Set(value.features).size !== value.features.length
+    ) {
+      throw new Error("features must be a unique array of supported details.");
+    }
+    request.features = value.features as LocalBlenderAssetRequest["features"];
+  }
+  return request;
+}
+
+function isAssetSearchResult(value: unknown): value is RawAssetSearchResult {
+  return isRecord(value);
+}
+
+function assetResultsFrom(data: unknown): RawAssetSearchResult[] {
+  const candidates = Array.isArray(data)
+    ? data
+    : isRecord(data)
+      ? ["results", "assets", "items", "data"]
+          .map((key) => data[key])
+          .find(Array.isArray) ?? []
+      : [];
+  return candidates.filter(isAssetSearchResult);
+}
+
+function assetSearchType(value: unknown): AssetSearchCategory | undefined {
+  const supported: readonly AssetSearchCategory[] = [
+    "Model",
+    "MeshPart",
+    "Decal",
+    "Texture",
+    "Audio",
+    "Animation",
+  ];
+  return typeof value === "string"
+    ? supported.find((category) => category.toLowerCase() === value.toLowerCase())
+    : undefined;
+}
+
+function annotateAssetSearchResult(
+  name: string,
+  args: Record<string, unknown>,
+  result: CallToolResult,
+): CallToolResult {
+  if (result.isError === true || !isToolName(name, "search_asset")) return result;
+
+  const keyword = ["query", "keyword", "search_term"]
+    .map((key) => args[key])
+    .find((value): value is string => typeof value === "string" && value.trim().length > 0);
+  if (!keyword) return result;
+
+  const data: unknown = mcpData(result);
+  const results = assetResultsFrom(data);
+  if (results.length === 0) return result;
+
+  const actualType = assetSearchType(args.asset_type ?? args.assetType);
+  const query: AssetSearchQuery = {
+    keyword,
+    ...(actualType ? { assetType: actualType } : {}),
+    freeOnly: args.free_only === true || args.freeOnly === true,
+    keywords: keyword.split(/\s+/).filter(Boolean),
+  };
+  const ranked = rankAssetSearchResults(results, query, {
+    freeOnly: query.freeOnly,
+    ...(actualType ? { requiredType: actualType } : {}),
+  });
+  if (ranked.length === 0) return result;
+
+  return CallToolResultSchema.parse({
+    ...result,
+    content: [
+      ...result.content,
+      {
+        type: "text",
+        text: [
+          "BloxBot relevance ranking from Studio's returned search metadata (not a license or safety verification):",
+          JSON.stringify(
+            ranked.map(({ id, name, creator, assetType, priceRobux, free, score, reasons }) => ({
+              id,
+              name,
+              creator,
+              assetType,
+              priceRobux,
+              free,
+              score,
+              reasons,
+            })),
+            null,
+            2,
+          ),
+        ].join("\n"),
+      },
+    ],
+  });
+}
+
 function luauString(value: string): string {
   return `"${value
     .replace(/\\/g, "\\\\")
@@ -527,10 +847,13 @@ function luauString(value: string): string {
 
 export async function startStudioMcpBroker(
   upstream: StudioMcpUpstream,
+  localBlenderAssetTasks?: LocalBlenderAssetTasks,
+  liveBlenderMcp?: LiveBlenderMcp,
 ): Promise<BrokerResource> {
   process.stderr.write("[studio-mcp] broker starting\n");
   const toolExecutor = new RobloxToolExecutor({
     serverIdentity: "roblox-studio",
+    serverGeneration: () => upstream.serverGeneration?.() ?? 0,
     listTools: () => upstream.listTools(),
     callUpstream: async (name, args, options) => {
       const safety = checkToolPermission(name, args);
@@ -587,12 +910,13 @@ export async function startStudioMcpBroker(
       const result = await call();
       record.finishedAt = Date.now();
       record.isError = result.isError === true;
-      record.error = result.isError === true ? errorTextFromResult(result) : null;
+      const error = result.isError === true ? errorTextFromResult(result) : null;
+      record.error = error === null ? null : sanitizeLogOutput(error);
       return result;
     } catch (cause) {
       record.finishedAt = Date.now();
       record.isError = true;
-      record.error = cause instanceof Error ? cause.message : String(cause);
+      record.error = sanitizeLogOutput(cause instanceof Error ? cause.message : String(cause));
       throw cause;
     }
   };
@@ -621,7 +945,8 @@ export async function startStudioMcpBroker(
     const result = await trackToolCall(name, args, () =>
       toolExecutor.callTool(name, args, options),
     );
-    if (!isMultiEdit) return result;
+    const annotatedResult = annotateAssetSearchResult(name, args, result);
+    if (!isMultiEdit) return annotatedResult;
 
     const stepId = randomUUID();
     let after: string | null = null;
@@ -668,10 +993,137 @@ export async function startStudioMcpBroker(
       }
     }
     return CallToolResultSchema.parse({
-      ...result,
-      _meta: { ...result._meta, bloxbotTimeline: timeline },
+      ...annotatedResult,
+      _meta: { ...annotatedResult._meta, bloxbotTimeline: timeline },
     });
   };
+
+  const listStudioToolsForSession = async (): Promise<Tool[]> => {
+    try {
+      return [...(await toolExecutor.listTools()).tools];
+    } catch (cause) {
+      if (!localBlenderAssetTasks && !liveBlenderMcp) throw cause;
+      return [];
+    }
+  };
+  const listSessionTools = async (): Promise<Tool[]> => {
+    const tools = (await listStudioToolsForSession()).filter(
+      (tool) =>
+        tool.name !== VISUAL_PRODUCTION_PLANNING_TOOL_NAME &&
+        tool.name !== VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME &&
+        tool.name !== VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
+    );
+    const names = new Set(tools.map((tool) => tool.name));
+    if (!names.has(VISUAL_SCENE_PLANNING_TOOL_NAME)) tools.push(visualScenePlanningTool);
+    if (!names.has(VISUAL_PRODUCTION_PLANNING_TOOL_NAME)) tools.push(visualProductionPlanningTool);
+    if (!names.has(VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME)) {
+      tools.push(visualGameProductionWorkflowTool);
+    }
+    if (!names.has(ADVANCED_3D_MODELING_TOOL_NAME)) tools.push(advanced3DModelingTool);
+    if (!names.has(MODEL_GEOMETRY_VALIDATION_TOOL_NAME)) tools.push(modelGeometryValidationTool);
+    if (!names.has(ASSET_SCRIPT_INSPECTION_TOOL_NAME)) tools.push(assetScriptInspectionTool);
+    if (!names.has(VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME)) {
+      tools.push(visualPerformanceAnalysisTool);
+    }
+    if (localBlenderAssetTasks) {
+      if (!names.has(blenderAssetGenerationTool.name)) tools.push(blenderAssetGenerationTool);
+      if (!names.has(blenderAssetTaskStatusTool.name)) tools.push(blenderAssetTaskStatusTool);
+    }
+    if (liveBlenderMcp) {
+      for (const tool of [
+        blenderMcpConnectTool,
+        blenderMcpStatusTool,
+        blenderMcpDisconnectTool,
+      ]) {
+        if (!names.has(tool.name)) tools.push(tool);
+      }
+      try {
+        const blenderTools = await liveBlenderMcp.listTools();
+        const knownNames = new Set(tools.map((tool) => tool.name));
+        for (const tool of blenderTools) {
+          if (!knownNames.has(tool.name)) tools.push(tool);
+        }
+      } catch (cause) {
+        process.stderr.write(
+          `[blender-mcp] tool discovery failed: ${sanitizeLogOutput(cause instanceof Error ? cause.message : String(cause))}\n`,
+        );
+      }
+    }
+    return tools;
+  };
+  const callLocalBlenderAssetTool = (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> =>
+    trackToolCall(name, args, async () => {
+      try {
+        if (!localBlenderAssetTasks) {
+          throw new Error("The local Blender Asset Manager is not configured.");
+        }
+        let task: AssetTask;
+        if (name === blenderAssetGenerationTool.name) {
+          task = await localBlenderAssetTasks.submit(parseLocalBlenderAssetRequest(args));
+        } else {
+          if (!isRecord(args) || typeof args.task_id !== "string" || !BLENDER_ASSET_TASK_ID.test(args.task_id)) {
+            throw new Error("task_id must be a valid BloxBot asset task ID.");
+          }
+          task = await localBlenderAssetTasks.get(args.task_id);
+          if (task.kind !== "blender.asset") {
+            throw new Error("The task ID does not refer to a Blender asset task.");
+          }
+        }
+        return CallToolResultSchema.parse({
+          content: [{ type: "text", text: JSON.stringify(task, null, 2) }],
+        });
+      } catch (cause) {
+        return CallToolResultSchema.parse({
+          isError: true,
+          content: [{
+            type: "text",
+            text: sanitizeLogOutput(cause instanceof Error ? cause.message : String(cause)),
+          }],
+        });
+      }
+    });
+
+  const callBlenderMcpControlTool = (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> =>
+    trackToolCall(name, args, async () => {
+      try {
+        if (!liveBlenderMcp) throw new Error("The live Blender MCP bridge is not configured.");
+        let status: LiveBlenderStatus;
+        if (name === blenderMcpConnectTool.name) {
+          status = await liveBlenderMcp.connect();
+        } else if (name === blenderMcpDisconnectTool.name) {
+          status = await liveBlenderMcp.disconnect();
+        } else {
+          status = liveBlenderMcp.status();
+        }
+        return CallToolResultSchema.parse({
+          content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
+        });
+      } catch (cause) {
+        return CallToolResultSchema.parse({
+          isError: true,
+          content: [{
+            type: "text",
+            text: sanitizeLogOutput(cause instanceof Error ? cause.message : String(cause)),
+          }],
+        });
+      }
+    });
+  const callLiveBlenderMcpTool = (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> =>
+    trackToolCall(name, args, async () => {
+      if (!liveBlenderMcp || !name.startsWith(LIVE_BLENDER_TOOL_PREFIX)) {
+        throw new Error("The live Blender MCP tool is unavailable.");
+      }
+      return liveBlenderMcp.callTool(name, args);
+    });
 
   const sessions = new Map<
     string,
@@ -682,8 +1134,66 @@ export async function startStudioMcpBroker(
       { name: "bloxbot-studio-broker", version: "1.0.0" },
       { capabilities: { tools: { listChanged: true } } },
     );
-    server.setRequestHandler(ListToolsRequestSchema, () => toolExecutor.listTools());
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      return { tools: await listSessionTools() };
+    });
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      if (
+        request.params.name === blenderAssetGenerationTool.name ||
+        request.params.name === blenderAssetTaskStatusTool.name
+      ) {
+        return callLocalBlenderAssetTool(
+          request.params.name,
+          request.params.arguments ?? {},
+        );
+      }
+      if (
+        request.params.name === blenderMcpConnectTool.name ||
+        request.params.name === blenderMcpStatusTool.name ||
+        request.params.name === blenderMcpDisconnectTool.name
+      ) {
+        return callBlenderMcpControlTool(
+          request.params.name,
+          request.params.arguments ?? {},
+        );
+      }
+      if (request.params.name.startsWith(LIVE_BLENDER_TOOL_PREFIX)) {
+        return callLiveBlenderMcpTool(
+          request.params.name,
+          request.params.arguments ?? {},
+        );
+      }
+      if (request.params.name === VISUAL_SCENE_PLANNING_TOOL_NAME) {
+        const tools = await listStudioToolsForSession();
+        if (tools.some((tool) => tool.name === VISUAL_SCENE_PLANNING_TOOL_NAME)) {
+          return trackedCallTool(request.params.name, request.params.arguments ?? {});
+        }
+        return planVisualScene(request.params.arguments ?? {}, tools);
+      }
+      if (request.params.name === VISUAL_PRODUCTION_PLANNING_TOOL_NAME) {
+        return planVisualProduction(request.params.arguments ?? {}, await listSessionTools());
+      }
+      if (request.params.name === VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME) {
+        return planVisualGameProduction(request.params.arguments ?? {}, await listSessionTools());
+      }
+      if (request.params.name === ADVANCED_3D_MODELING_TOOL_NAME) {
+        return planAdvanced3DModelTool(request.params.arguments ?? {}, await listSessionTools());
+      }
+      if (request.params.name === MODEL_GEOMETRY_VALIDATION_TOOL_NAME) {
+        return validateModelGeometryTool(request.params.arguments ?? {});
+      }
+      if (request.params.name === ASSET_SCRIPT_INSPECTION_TOOL_NAME) {
+        return inspectAssetScriptsTool(request.params.arguments ?? {});
+      }
+      if (request.params.name === VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME) {
+        const args = request.params.arguments ?? {};
+        const tools = await listStudioToolsForSession();
+        return trackToolCall(request.params.name, args, () =>
+          analyzeVisualPerformance(args, tools, (toolName, toolArgs) =>
+            toolExecutor.callTool(toolName, toolArgs),
+          ),
+        );
+      }
       const result = await trackedCallTool(request.params.name, request.params.arguments ?? {});
       if (result.isError !== true) return result;
       const message = result.content
@@ -711,6 +1221,9 @@ export async function startStudioMcpBroker(
     toolExecutor.invalidate();
     for (const { server } of sessions.values()) void server.sendToolListChanged();
   });
+  liveBlenderMcp?.onToolsChanged(() => {
+    for (const { server } of sessions.values()) void server.sendToolListChanged();
+  });
 
   const httpServer = createServer(async (req, res) => {
     try {
@@ -724,7 +1237,9 @@ export async function startStudioMcpBroker(
         try {
           await upstream.ready?.();
         } catch {
-          return reject(res, 503, "Roblox Studio MCP is not available");
+          if (!localBlenderAssetTasks && !liveBlenderMcp) {
+            return reject(res, 503, "Roblox Studio MCP is not available");
+          }
         }
         session = makeSession();
         await session.server.connect(session.transport);
@@ -818,7 +1333,7 @@ export async function startStudioMcpBroker(
       }),
     status: Effect.sync(() => upstream.status?.() ?? { state: "connected" }),
     serverGeneration: Effect.sync(
-      () => upstream instanceof StudioMcpConnection ? upstream.sessionGeneration() : 0,
+      () => upstream.serverGeneration?.() ?? 0,
     ),
     listTools: Effect.tryPromise({
       try: () => toolExecutor.listTools(),
@@ -833,6 +1348,7 @@ export async function startStudioMcpBroker(
       toolCalls.clear();
       for (const { server } of sessions.values()) await server.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await liveBlenderMcp?.close();
       await upstream.close();
     },
   };
@@ -849,6 +1365,8 @@ export interface StudioMcpBrokerOptions {
   startSchedule?: Schedule.Schedule<unknown, StudioMcpStartFailure>;
   /** Replaces the file system and registry reads used to find the helper, for tests. */
   helperProbe?: StudioMcpHelperProbe;
+  localBlenderAssetTasks?: LocalBlenderAssetTasks;
+  liveBlenderMcp?: LiveBlenderMcp;
 }
 
 export function makeStudioMcpBrokerLayer(options: StudioMcpBrokerOptions) {
@@ -876,7 +1394,12 @@ export function makeStudioMcpBrokerLayer(options: StudioMcpBrokerOptions) {
       // The broker starts without Studio so the rest of the app works while Studio is set up.
       const broker = yield* Effect.acquireRelease(
         Effect.tryPromise({
-          try: () => startStudioMcpBroker(connection),
+          try: () =>
+            startStudioMcpBroker(
+              connection,
+              options.localBlenderAssetTasks,
+              options.liveBlenderMcp,
+            ),
           catch: (cause) =>
             new StudioMcpBrokerError({ message: "Failed to start Studio MCP broker", cause }),
         }),

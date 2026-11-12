@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { DEFAULT_SYSTEM_PROMPT } from "@/lib/systemPrompt";
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  VISUAL_DEVELOPMENT_INSTRUCTIONS,
+  withVisualDevelopmentInstructions,
+} from "@/lib/systemPrompt";
 import {
   createOpenCodeConfig,
   studioMcpCommand,
@@ -40,7 +44,7 @@ describe("OpenCode configuration", () => {
     const config = createOpenCodeConfig(broker);
     const specialists = Object.entries(config.agents).filter(([id]) => id !== "studio");
 
-    expect(specialists).toHaveLength(10);
+    expect(specialists).toHaveLength(12);
     for (const [, agent] of specialists) {
       expect(agent.mode).toBe("subagent");
       expect(agent.steps).toBe(6);
@@ -51,18 +55,33 @@ describe("OpenCode configuration", () => {
 
 describe("system prompt", () => {
   it("uses the default until the user has written their own", () => {
-    expect(createOpenCodeConfig(broker).agents.studio.system).toBe(DEFAULT_SYSTEM_PROMPT);
-    expect(createOpenCodeConfig(broker, null).agents.studio.system).toBe(DEFAULT_SYSTEM_PROMPT);
-    expect(createOpenCodeConfig(broker, "Be brief.").agents.studio.system).toBe("Be brief.");
+    expect(createOpenCodeConfig(broker).agents.studio.system).toBe(
+      withVisualDevelopmentInstructions(DEFAULT_SYSTEM_PROMPT),
+    );
+    expect(createOpenCodeConfig(broker, null).agents.studio.system).toBe(
+      withVisualDevelopmentInstructions(DEFAULT_SYSTEM_PROMPT),
+    );
+    expect(createOpenCodeConfig(broker, "Be brief.").agents.studio.system).toBe(
+      withVisualDevelopmentInstructions("Be brief."),
+    );
+  });
+
+  it("appends the versioned visual guidance to custom instructions without replacing them", () => {
+    const prompt = withVisualDevelopmentInstructions("Keep responses concise.");
+    expect(prompt).toContain("Keep responses concise.");
+    expect(prompt).toContain(VISUAL_DEVELOPMENT_INSTRUCTIONS);
+    expect(withVisualDevelopmentInstructions(prompt)).toBe(prompt);
   });
 
   it("swaps only the prompt in a written config, and resets it", () => {
     const written = JSON.stringify(createOpenCodeConfig(broker));
     const custom = JSON.parse(withSystemPrompt(written, "Be brief."));
-    expect(custom.agents.studio.system).toBe("Be brief.");
+    expect(custom.agents.studio.system).toBe(withVisualDevelopmentInstructions("Be brief."));
     expect(custom.mcp.servers["roblox-studio"].url).toBe(broker.url);
 
     const reset = JSON.parse(withSystemPrompt(JSON.stringify(custom), null));
-    expect(reset.agents.studio.system).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(reset.agents.studio.system).toBe(
+      withVisualDevelopmentInstructions(DEFAULT_SYSTEM_PROMPT),
+    );
   });
 });

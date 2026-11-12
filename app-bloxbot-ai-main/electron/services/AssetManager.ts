@@ -31,6 +31,8 @@ const AGENT_IDS = [
   "graphics-ai",
   "animation-ai",
   "audio-ai",
+  "vfx-ai",
+  "ui-ai",
   "scripting-ai",
   "qa-ai",
   "optimization-ai",
@@ -202,6 +204,13 @@ export class AssetManagerService {
 
   async listTasks(): Promise<readonly AssetTask[]> {
     return this.fetchJson("/api/v1/tasks?limit=100", {}, Schema.Array(AssetTaskSchema));
+  }
+
+  async getTask(taskId: string): Promise<AssetTask> {
+    const id = await Schema.decodeUnknownPromise(
+      Schema.String.pipe(Schema.pattern(/^[a-f0-9]{32}$/)),
+    )(taskId);
+    return this.fetchJson(`/api/v1/tasks/${id}`, {}, AssetTaskSchema);
   }
 
   async listRecoverableTasks(): Promise<readonly AssetTask[]> {

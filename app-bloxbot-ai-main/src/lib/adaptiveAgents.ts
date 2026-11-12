@@ -22,6 +22,7 @@ const defineAgent = (
     "State assumptions and acceptance checks; distinguish proposed work from verified work.",
     "Do not claim to have edited, generated, imported, or runtime-tested anything.",
     "Do not download assets, use external services, or request credentials.",
+    "Never invent Roblox tool capabilities, asset IDs, licenses, rig compatibility, or runtime success.",
     "The coordinating Studio agent owns tool use and all changes.",
   ].join(" "),
 });
@@ -29,7 +30,7 @@ const defineAgent = (
 export const ADAPTIVE_AGENTS: readonly AdaptiveAgentDefinition[] = [
   defineAgent(
     "world-ai",
-    "World AI",
+    "Environment Artist",
     "world layout, cities, terrain, environments, maps, and traversal",
   ),
   defineAgent(
@@ -39,7 +40,7 @@ export const ADAPTIVE_AGENTS: readonly AdaptiveAgentDefinition[] = [
   ),
   defineAgent(
     "character-ai",
-    "Character AI",
+    "Character Specialist",
     "characters, NPC behavior, rigs, and character systems",
   ),
   defineAgent(
@@ -54,13 +55,23 @@ export const ADAPTIVE_AGENTS: readonly AdaptiveAgentDefinition[] = [
   ),
   defineAgent(
     "animation-ai",
-    "Animation AI",
-    "Roblox animation, movement, rigs, and procedural motion",
+    "Animation Specialist",
+    "Roblox animation workflows, rig compatibility, AnimationTrack priorities, natural timing, blending, and non-character TweenService motion",
   ),
   defineAgent(
     "audio-ai",
-    "Audio AI",
+    "Audio Specialist",
     "sound design plans, ambient audio, sound integration, and licensing checks",
+  ),
+  defineAgent(
+    "vfx-ai",
+    "VFX Specialist",
+    "reusable Roblox particle, light, beam, highlight, atmosphere, cleanup, and mobile performance profiles",
+  ),
+  defineAgent(
+    "ui-ai",
+    "UI Designer",
+    "consistent Roblox ScreenGui systems, responsive scale layouts, accessibility, interaction states, and mobile controls",
   ),
   defineAgent(
     "scripting-ai",

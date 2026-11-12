@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 
-from asset_manager.models import TaskCreate
+from asset_manager.models import TaskCreate, validate_task_parameters
 from asset_manager.pipelines import (
     PipelineExecutor,
     _box_mesh,
@@ -24,6 +24,30 @@ from asset_manager.storage import AssetStore
 
 
 class PipelineTests(unittest.TestCase):
+    def test_blender_asset_specs_allow_profiles_but_reject_unbounded_or_executable_input(self) -> None:
+        validate_task_parameters(
+            "blender.asset",
+            {
+                "profile": "european_house",
+                "style": "traditional",
+                "width": 18,
+                "height": 12,
+                "depth": 14,
+                "floors": 2,
+                "features": ["chimney", "balconies"],
+            },
+        )
+        for parameters in (
+            {"profile": "unknown_building"},
+            {"profile": "modern_house", "floors": 13},
+            {"profile": "modern_house", "height": 4, "floors": 3},
+            {"profile": "hotel", "height": 12},
+            {"profile": "modern_house", "features": ["arbitrary_script"]},
+            {"profile": "modern_house", "python": "print('not executed')"},
+        ):
+            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
+                validate_task_parameters("blender.asset", parameters)
+
     def test_procedural_mesh_and_texture_pass_format_validation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -52,6 +76,68 @@ class PipelineTests(unittest.TestCase):
 
 
 class OptionalIntegrationFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_profiled_blender_asset_exports_quality_reported_glb(self) -> None:
+        if find_blender() is None:
+            self.skipTest("Blender is not installed.")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AssetStore(root)
+            try:
+                result = await PipelineExecutor(store, root).execute(
+                    TaskCreate(
+                        kind="blender.asset",
+                        name="European house",
+                        parameters={
+                            "profile": "european_house",
+                            "style": "european",
+                            "width": 16,
+                            "height": 10,
+                            "depth": 12,
+                            "floors": 2,
+                            "format": "glb",
+                            "features": ["chimney", "entrance_steps"],
+                        },
+                    ),
+                    _noop_progress,
+                )
+                self.assertEqual(result["route"], "local-blender-profile")
+                self.assertTrue(result["quality_report"]["valid"])
+                self.assertTrue(result["quality_report"]["preview_rendered"])
+                self.assertGreater(result["quality_report"]["mesh_count"], 0)
+                self.assertEqual(result["quality_report"]["uv_mapped_mesh_count"], result["quality_report"]["mesh_count"])
+                self.assertTrue(result["quality_report"]["materials"])
+                record = store.get_asset(result["asset"]["id"])
+                self.assertIsNotNone(record)
+                self.assertEqual(record["metadata"]["profile"], "european_house")
+                self.assertEqual(validate_asset_file(Path(record["path"]), record["media_type"]), [])
+                preview = store.get_asset(result["preview_asset"]["id"])
+                self.assertIsNotNone(preview)
+                self.assertEqual(preview["media_type"], "image/png")
+                self.assertEqual(validate_asset_file(Path(preview["path"]), "image/png"), [])
+                self.assertEqual(record["metadata"]["preview_asset_id"], preview["id"])
+            finally:
+                store.close()
+
+    async def test_profiled_blender_asset_fails_explicitly_when_blender_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AssetStore(root)
+            try:
+                executor = PipelineExecutor(store, root)
+                with patch("asset_manager.pipelines.find_blender", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, "requires Blender"):
+                        await executor.execute(
+                            TaskCreate(
+                                kind="blender.asset",
+                                name="Profiled model",
+                                parameters={"profile": "modern_house"},
+                            ),
+                            _noop_progress,
+                        )
+                self.assertEqual(store.list_assets(), [])
+            finally:
+                store.close()
+
     async def test_blender_electric_bike_exports_validated_glb_and_fbx(self) -> None:
         if find_blender() is None:
             self.skipTest("Blender is not installed.")
@@ -170,20 +256,19 @@ class OptionalIntegrationFallbackTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
-    async def test_missing_blender_falls_back_to_validated_procedural_obj(self) -> None:
+    async def test_missing_blender_fails_instead_of_returning_a_different_mesh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = AssetStore(root)
             try:
                 executor = PipelineExecutor(store, root)
                 with patch("asset_manager.pipelines.find_blender", return_value=None):
-                    result = await executor.execute(
-                        TaskCreate(kind="blender.mesh", name="Fallback", parameters={"shape": "cube"}),
-                        _noop_progress,
-                    )
-                self.assertEqual(result["route"], "procedural-fallback")
-                self.assertTrue(result["validation"]["valid"])
-                self.assertTrue(Path(store.get_asset(result["asset"]["id"])["path"]).exists())
+                    with self.assertRaisesRegex(RuntimeError, "cannot produce its requested Blender model"):
+                        await executor.execute(
+                            TaskCreate(kind="blender.mesh", name="No fallback", parameters={"shape": "electric_bike"}),
+                            _noop_progress,
+                        )
+                self.assertEqual(store.list_assets(), [])
             finally:
                 store.close()
 

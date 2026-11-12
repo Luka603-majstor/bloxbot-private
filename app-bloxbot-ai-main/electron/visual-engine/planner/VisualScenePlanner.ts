@@ -10,6 +10,7 @@ import type {
   EnvironmentSpecification,
   RealismLevel,
   VisualAssetRequest,
+  VisualAssetType,
   VisualQualityReport,
   VisualScenePlan,
 } from "./VisualPlanTypes";
@@ -41,6 +42,38 @@ export class VisualScenePlanner {
   planScene(description: string, options: ScenePlanningOptions = {}): VisualScenePlan {
     const id = generateId("plan");
     const lower = description.toLowerCase();
+    const isUrbanScene = /\b(city|street|avenue|highway|village|neighborhood|town|district)\b/.test(lower);
+    const isNatureScene = /\b(forest|wilderness|island|park|field|desert|mountain|landscape|nature)\b/.test(lower);
+    const isComponentRequest =
+      /\b(modular component|building component|wall segment|roof segment|facade panel|road segment|tile segment)\b/.test(lower);
+    const isInteriorRequest = /\b(interior|room|inside|indoor)\b/.test(lower);
+    const isSceneRequest =
+      !isComponentRequest &&
+      (isUrbanScene ||
+        isNatureScene ||
+        isInteriorRequest ||
+        /\b(environment|scene|map|level|world|area|road|path|trail)\b/.test(lower));
+    const isBuildingRequest =
+      /\b(building|house|home|apartment|shop|store|restaurant|cafe|bakery|garage|factory|skyscraper|castle|church|cathedral)\b/.test(lower);
+    const primaryAssetType: VisualAssetType = isSceneRequest
+      ? "complete_scene"
+      : isComponentRequest
+        ? "modular_component"
+        : /\b(texture|decal)\b/.test(lower)
+            ? "texture"
+            : /\b(material|surface)\b/.test(lower)
+              ? "surface_material"
+              : /\b(animation|animate|walk cycle|idle cycle)\b/.test(lower)
+                ? "animation"
+                : /\b(vfx|visual effect|particle effect|fire effect|smoke effect)\b/.test(lower)
+                  ? "visual_effect"
+                  : /\b(character|avatar|npc)\b/.test(lower)
+                    ? "character"
+                    : isBuildingRequest
+                      ? "building"
+                      : /\b(audio|sound|music)\b/.test(lower)
+                        ? "audio"
+                        : "individual_3d_asset";
 
     // 1. Detect Realism Level
     const realismLevel: RealismLevel =
@@ -120,7 +153,7 @@ export class VisualScenePlanner {
         heightVariation: [0.85, 1.3],
       },
       roadsAndPathways: {
-        hasRoads: !lower.includes("wilderness") && !lower.includes("island without roads"),
+        hasRoads: isUrbanScene || /\b(road|path|trail|street)\b/.test(lower),
         surfaceType: lower.includes("cobblestone") ? "cobblestone" : "asphalt",
         hasCurbs: true,
         hasSidewalks: true,
@@ -132,7 +165,13 @@ export class VisualScenePlanner {
 
     // 5. Buildings
     const buildings: BuildingSpecification[] = [];
-    if (!lower.includes("pure nature") && !lower.includes("empty forest")) {
+    const shouldPlanBuildings =
+      !isInteriorRequest &&
+      (primaryAssetType === "building" ||
+        (isSceneRequest &&
+          (isBuildingRequest ||
+            (isUrbanScene && /\b(buildings|architecture|downtown|cityscape)\b/.test(lower)))));
+    if (shouldPlanBuildings) {
       const primaryBuilding: BuildingSpecification = {
         id: generateId("bld"),
         name: `${architecturalStyle} Main Structure`,
@@ -164,65 +203,113 @@ export class VisualScenePlanner {
     // 6. Asset Requests (Structured requests for Decision Engine)
     const assetRequests: VisualAssetRequest[] = [];
 
-    // Complete Scene request if applicable
-    if (lower.includes("city") || lower.includes("street") || lower.includes("village") || lower.includes("neighborhood") || lower.includes("scene")) {
-      const enhanced = enhanceVisualPrompt(description, "urban");
-      assetRequests.push({
-        id: generateId("req"),
-        name: "Environment Layout",
-        assetType: "complete_scene",
-        prompt: enhanced.enhancedPrompt,
-        category: "urban",
-        dimensions: [dimensions.size[0], 20, dimensions.size[2]],
-        placementPosition: [0, 0, 0],
-        strategy: "strategy_b_ai_generation",
-        strategyReason: "Complete environment layout benefits from Studio's generate_scene tool or modular street assemblies.",
-        selectedToolOrSource: "generate_scene",
-      });
-    }
-
-    // Road & Sidewalk elements
-    if (environment.roadsAndPathways.hasRoads) {
-      assetRequests.push({
-        id: generateId("req"),
-        name: "Standard 2-Lane Asphalt Roadway with Curbs",
-        assetType: "modular_component",
-        prompt: "Modular straight asphalt street section with concrete curbs and white dashed center lane marking",
-        category: "roads",
-        dimensions: [32, 2, 64],
-        strategy: "strategy_d_modular",
-        strategyReason: "Roads are best constructed from high-quality modular road segments with accurate collision.",
-        selectedToolOrSource: "modular_road_kit",
-        materials: [REALISTIC_SURFACE_PRESETS.weathered_asphalt, REALISTIC_SURFACE_PRESETS.brushed_concrete_sidewalk],
-      });
-    }
-
-    // Street furniture / Props
-    assetRequests.push({
+    const addRequest = (
+      name: string,
+      assetType: VisualAssetType,
+      prompt: string,
+      category: string,
+      dimensionsForAsset?: [number, number, number],
+    ) => assetRequests.push({
       id: generateId("req"),
-      name: "Cast Iron Streetlamp with Luminaire",
-      assetType: "individual_3d_asset",
-      prompt: "Victorian or modern urban streetlamp with frosted glass luminaire fixture and mounting bracket",
-      category: "props",
-      dimensions: [4, 16, 4],
-      strategy: "strategy_a_search",
-      strategyReason: "High-quality streetlights exist in the asset catalog and local library; search first.",
-      selectedToolOrSource: "search_asset",
+      name,
+      assetType,
+      prompt,
+      category,
+      ...(dimensionsForAsset ? { dimensions: dimensionsForAsset } : {}),
+      placementPosition: [0, 0, 0],
+      strategy: "strategy_unavailable",
+      strategyReason: "Resolve against live asset and generation capabilities before selecting an executable strategy.",
     });
 
-    // Vegetation
-    if (environment.vegetation.density !== "sparse") {
+    if (isSceneRequest) {
+      const promptCategory = isInteriorRequest
+        ? "interiors"
+        : isNatureScene
+          ? "nature"
+          : "urban";
+      const enhanced = enhanceVisualPrompt(description, promptCategory);
       assetRequests.push({
         id: generateId("req"),
-        name: "Realistic Mature Oak Tree",
-        assetType: "individual_3d_asset",
-        prompt: "Mature oak tree with textured bark trunk and tiered leafy canopy branches",
-        category: "nature",
-        dimensions: [16, 24, 16],
-        strategy: "strategy_a_search",
-        strategyReason: "Natural foliage meshes with optimized triangle counts are best sourced from verified asset collections.",
-        selectedToolOrSource: "search_asset",
+        name: "Environment Section",
+        assetType: "complete_scene",
+        prompt: enhanced.enhancedPrompt,
+        category: promptCategory,
+        dimensions: [dimensions.size[0], 20, dimensions.size[2]],
+        placementPosition: [0, 0, 0],
+        strategy: "strategy_unavailable",
+        strategyReason: "Resolve against live scene-generation capabilities; do not assume generate_scene is available.",
       });
+    } else {
+      const promptCategory =
+        primaryAssetType === "building"
+          ? "architecture"
+          : primaryAssetType === "surface_material" || primaryAssetType === "texture"
+            ? "props"
+            : primaryAssetType === "character"
+              ? "character_environments"
+              : primaryAssetType === "individual_3d_asset" && /\b(vehicle|car|truck|bike|boat)\b/.test(lower)
+                ? "vehicles"
+                : primaryAssetType === "individual_3d_asset" && /\b(tree|plant|flower|bush|rock|fern)\b/.test(lower)
+                  ? "nature"
+                : "props";
+      addRequest(
+        description.slice(0, 80),
+        primaryAssetType,
+        enhanceVisualPrompt(description, promptCategory).enhancedPrompt,
+        promptCategory,
+        dimensions.size,
+      );
+    }
+
+    if (
+      isSceneRequest &&
+      environment.roadsAndPathways.hasRoads &&
+      (isUrbanScene || /\b(road|street|highway)\b/.test(lower))
+    ) {
+      addRequest(
+        "Roadway and Sidewalk Section",
+        "modular_component",
+        "Road section matching the requested environment, including appropriate pavement, curbs, accessible sidewalks, markings, and drainage.",
+        "roads",
+        [32, 2, 64],
+      );
+      assetRequests[assetRequests.length - 1].materials = [
+        REALISTIC_SURFACE_PRESETS.weathered_asphalt,
+        REALISTIC_SURFACE_PRESETS.brushed_concrete_sidewalk,
+      ];
+    }
+
+    if (isSceneRequest && buildings.length > 0) {
+      addRequest(
+        buildings[0].name,
+        "building",
+        enhanceVisualPrompt(
+          `${description}; create a coherent ${buildings[0].architecturalStyle} building with the planned footprint, story count, facade materials, roof, windows, entrances, and exterior fixtures.`,
+          "architecture",
+        ).enhancedPrompt,
+        "architecture",
+        [buildings[0].footprint[0], buildings[0].heightStuds, buildings[0].footprint[1]],
+      );
+    }
+
+    if (isUrbanScene && /\b(street|city|urban|downtown|village|neighborhood)\b/.test(lower)) {
+      addRequest(
+        "Street Furniture Set",
+        "individual_3d_asset",
+        "A cohesive, environment-appropriate street furniture prop selected to complement the requested architecture and scale.",
+        "props",
+        [4, 16, 4],
+      );
+    }
+
+    if (isNatureScene && /\b(tree|trees|forest|woods|woodland|grove|vegetation)\b/.test(lower)) {
+      addRequest(
+        "Environment Vegetation Asset",
+        "individual_3d_asset",
+        "A varied, biome-appropriate vegetation asset with a distinct silhouette, optimized geometry, and natural material variation.",
+        "nature",
+        [16, 24, 16],
+      );
     }
 
     // 7. Visual Quality & Performance Report
@@ -259,7 +346,7 @@ export class VisualScenePlanner {
       ],
     };
 
-    const isInterior = /\b(interior|room|house|apartment|home|building interior)\b/.test(lower);
+    const isInterior = isInteriorRequest;
     const isOpenArea = /\b(forest|wilderness|island|park|field|desert|mountain|landscape)\b/.test(lower);
     const sectionPlan = planSceneSections({
       planId: id,
@@ -267,7 +354,10 @@ export class VisualScenePlanner {
       dimensions,
       scope: isInterior ? "interior" : isOpenArea ? "open_area" : "complete_scene",
       realismLevel,
-      singleArea: isOpenArea && dimensions.size[0] <= 320 && dimensions.size[2] <= 320,
+      singleArea:
+        (isOpenArea || !isSceneRequest) &&
+        dimensions.size[0] <= 320 &&
+        dimensions.size[2] <= 320,
       containerRoot: "Workspace.GeneratedScene",
       supportingAssets: assetRequests.map((request) => request.name),
       promptFor: (section) => enhanceVisualPrompt(
@@ -280,6 +370,7 @@ export class VisualScenePlanner {
       id,
       title: description.slice(0, 48),
       description,
+      primaryAssetType,
       realismLevel,
       dimensions,
       sectioning: sectionPlan.sectioning,

@@ -11,6 +11,7 @@ import { createOpenCodeConfig, OPENCODE_ISOLATION_ENV } from "../opencodeConfig"
 import { loadShellPath } from "../shellEnv";
 import { ensureOpenCodeBinary } from "./OpenCodeBinary";
 import { StudioMcpBroker } from "./StudioMcpBroker";
+import { sanitizeLogOutput } from "../visual-engine/mcp/RobloxPermissions";
 
 const LOOPBACK = "127.0.0.1";
 const STARTUP_TIMEOUT = "60 seconds";
@@ -44,19 +45,19 @@ function appendBounded(current: string, chunk: string): string {
   return next.length > OUTPUT_TAIL_MAX_CHARS ? next.slice(-OUTPUT_TAIL_MAX_CHARS) : next;
 }
 
-/** Logs OpenCode's output and keeps a bounded tail of each stream. */
+/** Keeps bounded diagnostic tails and logs stream sizes without logging their contents. */
 export function trackOpenCodeOutput(child: ChildProcessWithoutNullStreams): OpenCodeOutputTail {
   let stderr = "";
   let stdout = "";
   child.stdout.on("data", (data: Buffer) => {
     const text = data.toString();
     stdout = appendBounded(stdout, text);
-    Effect.runSync(Effect.logInfo(`[opencode] ${text.trimEnd()}`));
+    Effect.runSync(Effect.logInfo(`[opencode] stdout received (${data.byteLength} bytes)`));
   });
   child.stderr.on("data", (data: Buffer) => {
     const text = data.toString();
     stderr = appendBounded(stderr, text);
-    Effect.runSync(Effect.logError(`[opencode] ${text.trimEnd()}`));
+    Effect.runSync(Effect.logError(`[opencode] stderr received (${data.byteLength} bytes)`));
   });
   return {
     stderr: () => stderr,
@@ -68,7 +69,7 @@ export function trackOpenCodeOutput(child: ChildProcessWithoutNullStreams): Open
 /** Appends the end of OpenCode's stderr (or stdout when stderr is empty) to a message. */
 export function withOutputTail(message: string, output: OpenCodeOutputTail): string {
   const raw = output.stderr().trim() ? output.stderr() : output.stdout();
-  const tail = raw
+  const tail = sanitizeLogOutput(raw)
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strips ANSI color codes.
     .replace(/\u001b\[[\d;]*m/g, "")
     .replace(/\s+/g, " ")

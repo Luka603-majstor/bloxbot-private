@@ -30,7 +30,7 @@ export function getToolFallbackAdvice(
         return {
           toolName,
           hasFallback: true,
-          advice: `Studio MCP does not expose 'generate_mesh' in this build. You can use BloxBot's Blender bridge (${services.blenderVersion ?? "detected"}) via the Asset Manager to generate 3D primitives and vehicle geometry, then import via BloxBot Asset Manager.`,
+          advice: `Studio MCP does not expose 'generate_mesh' in this build. When available, use bloxbot_generate_blender_asset for a bounded local architectural or prop profile, then inspect its task and quality report before manually importing the local GLB/FBX. It does not publish or alter Studio.`,
           suggestedAction: "asset_manager",
         };
       }

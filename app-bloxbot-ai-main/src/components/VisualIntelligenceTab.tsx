@@ -1,3 +1,4 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
@@ -21,6 +22,17 @@ import { useMemo, useState } from "react";
 
 import { useVisualEngine } from "@/hooks/useVisualEngine";
 import {
+  type Advanced3DModelPlan,
+  type AssetReusePreference,
+  type GeometryQuality,
+  MODELING_STRATEGIES,
+  type ModelCategory,
+  type ModelingStrategy,
+  type ModelToolCapability,
+  planAdvanced3DModel,
+} from "@/lib/advanced3DModeling";
+import { desktop } from "@/lib/desktop";
+import {
   type AssetCategory,
   DEFAULT_LIBRARY_INDEX,
   type EnhancedPrompt,
@@ -29,6 +41,7 @@ import {
   type VisualScenePlan,
   VisualScenePlanner,
 } from "@/lib/visualEngine";
+import { useStudioTargetOptional } from "@/providers/StudioTargetProvider";
 import type {
   VisualEngineReport,
   VisualToolCapability,
@@ -147,7 +160,7 @@ const FEATURES: readonly FeatureCheck[] = [
   },
   {
     id: "blender",
-    label: "Blender bridge",
+    label: "Local Blender assets",
     icon: Layers,
     tools: [],
     detail: (report) =>
@@ -267,10 +280,22 @@ function ToolRow({ tool }: { tool: VisualToolCapability }) {
           ))}
         </div>
       ) : null}
-      {tool.schemaState === "malformed" ? (
+      {tool.schemaState !== "ok" ? (
         <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-400">
-          Studio sent a malformed input schema for this tool.
+          {tool.schemaState === "malformed"
+            ? "Studio sent a malformed input schema. Calls are disabled."
+            : "Studio did not provide an input schema. Calls are disabled."}
         </p>
+      ) : null}
+      {tool.discovered && tool.inputSchema !== null ? (
+        <details className="mt-2 text-[10px]">
+          <summary className="cursor-pointer text-muted-foreground">
+            Full input schema · {tool.serverIdentity}
+          </summary>
+          <pre className="mt-1 max-h-64 overflow-auto rounded bg-muted/50 p-2 text-[10px] leading-4 text-foreground">
+            {JSON.stringify(tool.inputSchema, null, 2)}
+          </pre>
+        </details>
       ) : null}
       {tool.lastError ? (
         <p className="mt-1 break-words text-[10px] leading-4 text-red-600 dark:text-red-400">
@@ -347,10 +372,34 @@ const STRATEGY_LABELS: Record<string, { label: string; badgeClass: string }> = {
     label: "Strategy D: Modular Kit",
     badgeClass: "border-purple-500/30 bg-purple-500/10 text-purple-700 dark:text-purple-300",
   },
+  strategy_unavailable: {
+    label: "No verified route",
+    badgeClass: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+  },
 };
 
 export default function VisualIntelligenceTab() {
   const { data: report, isPending, isFetching, error, refetch } = useVisualEngine();
+  const queryClient = useQueryClient();
+  const liveBlender = useQuery({
+    queryKey: ["live-blender-mcp-status"],
+    queryFn: desktop.getLiveBlenderMcpStatus,
+    refetchInterval: 3000,
+  });
+  const connectBlender = useMutation({
+    mutationFn: desktop.connectLiveBlenderMcp,
+    onSuccess: (status) => queryClient.setQueryData(["live-blender-mcp-status"], status),
+    onError: () => void queryClient.invalidateQueries({ queryKey: ["live-blender-mcp-status"] }),
+  });
+  const disconnectBlender = useMutation({
+    mutationFn: desktop.disconnectLiveBlenderMcp,
+    onSuccess: (status) => queryClient.setQueryData(["live-blender-mcp-status"], status),
+    onError: () => void queryClient.invalidateQueries({ queryKey: ["live-blender-mcp-status"] }),
+  });
+  const openBlenderSetup = useMutation({
+    mutationFn: () => desktop.openUrl("https://github.com/ahujasid/mcp-for-blender"),
+  });
+  const selectedStudio = useStudioTargetOptional()?.selected ?? null;
   const [showAllTools, setShowAllTools] = useState(false);
 
   // Visual Scene Planning & Prompt Enhancement Interactive State
@@ -359,6 +408,20 @@ export default function VisualIntelligenceTab() {
   );
   const [activePlan, setActivePlan] = useState<VisualScenePlan | null>(null);
   const [enhancedPrompt, setEnhancedPrompt] = useState<EnhancedPrompt | null>(null);
+  const [modelPrompt, setModelPrompt] = useState(
+    "Detailed modern European residential building with modular facade and separate window assemblies",
+  );
+  const [modelStyle, setModelStyle] = useState("");
+  const [modelDimensions, setModelDimensions] = useState("");
+  const [modelCategory, setModelCategory] = useState<ModelCategory | "auto">("auto");
+  const [modelingStrategy, setModelingStrategy] = useState<"auto" | ModelingStrategy>("auto");
+  const [assetReusePreference, setAssetReusePreference] = useState<AssetReusePreference>("prefer");
+  const [geometryQuality, setGeometryQuality] = useState<GeometryQuality>("balanced");
+  const [detailLevel, setDetailLevel] = useState<"low" | "balanced" | "high">("balanced");
+  const [iterationLimit, setIterationLimit] = useState(2);
+  const [referenceImageUsage, setReferenceImageUsage] = useState(true);
+  const [modelPlan, setModelPlan] = useState<Advanced3DModelPlan | null>(null);
+  const [modelPlanError, setModelPlanError] = useState<string | null>(null);
 
   // Asset Library State
   const [libraryCategory, setLibraryCategory] = useState<AssetCategory | "all">("all");
@@ -380,6 +443,65 @@ export default function VisualIntelligenceTab() {
     const enhanced = enhanceVisualPrompt(promptInput);
     setActivePlan(plan);
     setEnhancedPrompt(enhanced);
+  };
+
+  const handlePlanModel = () => {
+    if (!report || !modelPrompt.trim()) return;
+    const tools: ModelToolCapability[] = report.tools
+      .filter(
+        (tool) =>
+          tool.discovered &&
+          tool.schemaState === "ok" &&
+          (tool.status === "available" || tool.status === "generation_running"),
+      )
+      .map((tool) => ({
+        name: tool.name,
+        ...(tool.inputSchema === null ? {} : { inputSchema: tool.inputSchema }),
+      }));
+    if (liveBlender.data?.state === "connected") {
+      tools.push(...liveBlender.data.toolNames.map((name) => ({ name })));
+    }
+
+    try {
+      let dimensions: [number, number, number] | undefined;
+      if (modelDimensions.trim()) {
+        const values = modelDimensions.split(",").map((value) => Number(value.trim()));
+        const [width, height, depth] = values;
+        if (
+          values.length !== 3 ||
+          width === undefined ||
+          height === undefined ||
+          depth === undefined
+        ) {
+          throw new Error("Dimensions must be width, height, depth in studs.");
+        }
+        dimensions = [width, height, depth];
+      }
+      const plan = planAdvanced3DModel({
+        name: modelPrompt.slice(0, 120),
+        prompt: modelPrompt,
+        category: modelCategory,
+        ...(dimensions === undefined ? {} : { dimensions }),
+        ...(modelStyle.trim() ? { style: modelStyle.trim() } : {}),
+        preferences: {
+          strategy: modelingStrategy,
+          assetReuse: assetReusePreference,
+          geometryQuality,
+          detailLevel,
+          iterationLimit,
+          referenceImageUsage,
+        },
+        tools,
+        libraryEntries: assetLibrary.getAllEntries(),
+      });
+      setModelPlan(plan);
+      setModelPlanError(null);
+    } catch (cause) {
+      setModelPlan(null);
+      setModelPlanError(
+        cause instanceof Error ? cause.message : "The model plan could not be created.",
+      );
+    }
   };
 
   const grouped = useMemo(() => {
@@ -423,10 +545,31 @@ export default function VisualIntelligenceTab() {
   }
 
   const usableTools = report.tools.filter(
-    (tool) => tool.status === "available" || tool.status === "generation_running",
+    (tool) =>
+      tool.discovered && (tool.status === "available" || tool.status === "generation_running"),
   ).length;
-  const runningJobs = report.generationJobs.filter((job) => job.status === "running");
+  const discoveredTools = report.tools.filter((tool) => tool.discovered).length;
+  const runningGenerationCalls = report.generationJobs.filter((job) => job.status === "running");
   const erroredTools = report.tools.filter((tool) => tool.lastError);
+  const usableStudioToolNames = new Set(
+    report.tools
+      .filter((tool) => tool.status === "available" || tool.status === "generation_running")
+      .map((tool) => tool.name),
+  );
+  const qualityReviewTools = [
+    "search_game_tree",
+    "inspect_instance",
+    "get_studio_state",
+    "screen_capture",
+    "get_console_output",
+    "start_stop_play",
+  ];
+  const availableQualityReviewTools = qualityReviewTools.filter((name) =>
+    usableStudioToolNames.has(name),
+  );
+  const connectedSelectedStudio = selectedStudio
+    ? report.studios.find((studio) => studio.key === selectedStudio.key)
+    : undefined;
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6 p-6">
@@ -437,8 +580,7 @@ export default function VisualIntelligenceTab() {
             <h2 className="text-lg font-medium">Visual Intelligence Engine</h2>
           </div>
           <p className="mt-1 text-xs leading-5 text-muted-foreground">
-            Dynamic capability discovery, AI visual planning, 4-tier asset decision routing, and CC0
-            smart asset library.
+            Live MCP capability discovery, AI visual planning, and a verified local asset index.
           </p>
         </div>
         <button
@@ -454,7 +596,7 @@ export default function VisualIntelligenceTab() {
 
       {/* Top Status Banner */}
       <section className="rounded-lg border border-border/70 p-4 bg-card">
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <div>
             <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Studio MCP</p>
             <p className="mt-1 flex items-center gap-1.5 text-sm font-medium">
@@ -468,33 +610,41 @@ export default function VisualIntelligenceTab() {
           </div>
           <div>
             <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-              Connected Studio
+              Selected Studio
             </p>
-            <p className="mt-1 text-sm font-medium tabular-nums">
-              {report.studios.length} instance(s)
+            <p className="mt-1 truncate text-sm font-medium">
+              {connectedSelectedStudio?.label ?? "None selected"}
             </p>
-            {report.studios.length > 0 ? (
-              <p
-                className="mt-0.5 truncate text-[10px] text-muted-foreground"
-                title={report.studios.map((s) => `${s.label} (${s.key})`).join(", ")}
-              >
-                {report.studios.map((s) => `${s.label} (${s.key})`).join(", ")}
+            {connectedSelectedStudio ? (
+              <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                {connectedSelectedStudio.key}
               </p>
-            ) : null}
+            ) : selectedStudio ? (
+              <p className="mt-0.5 truncate text-[10px] text-amber-600 dark:text-amber-400">
+                The selected instance is not currently connected.
+              </p>
+            ) : (
+              <p className="mt-0.5 text-[10px] text-muted-foreground">
+                Select a Studio in the chat toolbar.
+              </p>
+            )}
           </div>
           <div>
             <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-              MCP Tools Usable
+              Available MCP Tools
+            </p>
+            <p className="mt-1 text-sm font-medium tabular-nums">{usableTools}</p>
+            <p className="mt-0.5 text-[10px] text-muted-foreground">
+              of {discoveredTools} discovered
+            </p>
+          </div>
+          <div>
+            <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
+              Active Generation Calls
             </p>
             <p className="mt-1 text-sm font-medium tabular-nums">
-              {usableTools}/{report.tools.length}
+              {runningGenerationCalls.length} running
             </p>
-          </div>
-          <div>
-            <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-              Active Generation Jobs
-            </p>
-            <p className="mt-1 text-sm font-medium tabular-nums">{runningJobs.length} running</p>
           </div>
         </div>
         {report.studiosError ? (
@@ -509,6 +659,358 @@ export default function VisualIntelligenceTab() {
         ) : null}
       </section>
 
+      <section
+        className="space-y-3 rounded-lg border border-border/70 bg-card p-4"
+        aria-label="Live Blender MCP connection"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-sm font-medium">Live Blender MCP</h3>
+            <p className="mt-1 max-w-2xl text-xs leading-5 text-muted-foreground">
+              Connect to the running Blender add-on to inspect and model in its active document.
+              BloxBot launches the installed MCP server in offline mode, enables its safe-code
+              checks, and disables that server's telemetry. The Blender add-on's separate telemetry
+              consent remains under your control; BloxBot never installs it or starts Blender for
+              you.
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground" aria-live="polite">
+              {liveBlender.data?.message ?? "Checking live Blender connection…"}
+            </p>
+            {connectBlender.error || disconnectBlender.error ? (
+              <p role="alert" className="mt-1 text-xs text-destructive">
+                {(connectBlender.error ?? disconnectBlender.error)?.message}
+              </p>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50"
+            onClick={() =>
+              liveBlender.data?.state === "connected"
+                ? disconnectBlender.mutate()
+                : connectBlender.mutate()
+            }
+            disabled={connectBlender.isPending || disconnectBlender.isPending}
+          >
+            {connectBlender.isPending || disconnectBlender.isPending
+              ? "Working…"
+              : liveBlender.data?.state === "connected"
+                ? "Disconnect"
+                : "Connect"}
+          </button>
+        </div>
+        {liveBlender.data?.state !== "connected" ? (
+          <p className="text-[11px] leading-5 text-muted-foreground">
+            Requires the community MCP for Blender package and its Blender add-on to be installed
+            and running. BloxBot will not download packages.{" "}
+            <button
+              type="button"
+              className="underline underline-offset-2 hover:text-foreground"
+              onClick={() => openBlenderSetup.mutate()}
+            >
+              Setup instructions
+            </button>
+          </p>
+        ) : null}
+        {liveBlender.error || openBlenderSetup.error ? (
+          <p role="alert" className="text-xs text-destructive">
+            {(liveBlender.error ?? openBlenderSetup.error)?.message}
+          </p>
+        ) : null}
+      </section>
+
+      <section
+        className="space-y-3 rounded-lg border border-border/70 bg-card p-4"
+        aria-label="Unified game production and quality workflow"
+      >
+        <div className="flex items-center gap-2">
+          <Compass aria-hidden="true" size={15} className="text-primary" />
+          <h3 className="text-sm font-medium">Unified Game Production Workflow</h3>
+        </div>
+        <p className="text-xs leading-5 text-muted-foreground">
+          The BloxBot OpenCode broker exposes a planning-only coordinator that combines scene and
+          animation/VFX/audio/UI plans. It does not execute generation or claim a successful
+          playtest. The agent then works through the live Studio schemas and the existing Luau
+          workflow.
+        </p>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="rounded-md border border-border/60 p-2.5">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              Quality profiles
+            </p>
+            <p className="mt-1 text-xs font-medium">LOW · BALANCED · HIGH · ULTRA</p>
+            <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
+              Profile targets guide generated-section budgets; they are heuristics, not Roblox
+              platform limits.
+            </p>
+          </div>
+          <div className="rounded-md border border-border/60 p-2.5">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              Read-only performance probe
+            </p>
+            <p className="mt-1 text-xs font-medium">
+              {usableStudioToolNames.has("execute_luau")
+                ? "Luau execution is available; probe still validates its live schema."
+                : "Unavailable until execute_luau is advertised."}
+            </p>
+            <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
+              Measures instance/effect/script-container counts when supported. Triangle counts, draw
+              calls, texture dimensions, and active connections are not inferred.
+            </p>
+          </div>
+          <div className="rounded-md border border-border/60 p-2.5 sm:col-span-2">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              Live visual QA tools
+            </p>
+            <p className="mt-1 text-xs font-medium">
+              {availableQualityReviewTools.length} of {qualityReviewTools.length} listed checks
+              available
+            </p>
+            <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
+              {availableQualityReviewTools.length > 0
+                ? availableQualityReviewTools.join(", ")
+                : "No hierarchy, screenshot, playtest, or console inspection tool is currently available."}
+              . Visual and runtime checks remain unverified until the agent runs them against the
+              selected Studio.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section
+        className="space-y-4 rounded-lg border border-border/70 bg-card p-4"
+        aria-label="Advanced 3D modeling planner"
+      >
+        <div className="flex items-center gap-2">
+          <Boxes aria-hidden="true" size={15} className="text-primary" />
+          <h3 className="text-sm font-medium">Advanced 3D Modeling Planner</h3>
+        </div>
+        <p className="text-xs leading-5 text-muted-foreground">
+          Analyze a model before generating it. The preview uses schema-valid Studio tools and
+          dynamically discovered Blender tool names; it does not call either tool or verify
+          geometry.
+        </p>
+        <label className="block space-y-1">
+          <span className="text-[11px] font-medium">Model request</span>
+          <textarea
+            value={modelPrompt}
+            onChange={(event) => setModelPrompt(event.target.value)}
+            rows={2}
+            maxLength={4000}
+            className="w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+        </label>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Dimensions in studs (width, height, depth)</span>
+            <input
+              value={modelDimensions}
+              onChange={(event) => setModelDimensions(event.target.value)}
+              placeholder="Leave blank to use a labeled estimate"
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            />
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Style</span>
+            <input
+              value={modelStyle}
+              onChange={(event) => setModelStyle(event.target.value)}
+              maxLength={120}
+              placeholder="e.g. modern European"
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            />
+          </label>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Object category</span>
+            <select
+              value={modelCategory}
+              onChange={(event) => setModelCategory(event.target.value as ModelCategory | "auto")}
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            >
+              {[
+                "auto",
+                "building",
+                "vehicle",
+                "furniture",
+                "vegetation",
+                "character",
+                "environment",
+                "modular_component",
+                "technical_part",
+                "surface_material",
+                "prop",
+              ].map((value) => (
+                <option key={value} value={value}>
+                  {value.replace(/_/g, " ")}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Modeling strategy</span>
+            <select
+              value={modelingStrategy}
+              onChange={(event) =>
+                setModelingStrategy(event.target.value as "auto" | ModelingStrategy)
+              }
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            >
+              <option value="auto">Automatic</option>
+              {MODELING_STRATEGIES.map((strategy) => (
+                <option key={strategy} value={strategy}>
+                  {strategy.replace(/_/g, " ")}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Asset reuse preference</span>
+            <select
+              value={assetReusePreference}
+              onChange={(event) =>
+                setAssetReusePreference(event.target.value as AssetReusePreference)
+              }
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            >
+              <option value="prefer">Prefer suitable existing assets</option>
+              <option value="balanced">Balanced</option>
+              <option value="avoid">Prefer custom modeling</option>
+            </select>
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Geometry quality</span>
+            <select
+              value={geometryQuality}
+              onChange={(event) => setGeometryQuality(event.target.value as GeometryQuality)}
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            >
+              <option value="performance">Performance-focused</option>
+              <option value="balanced">Balanced</option>
+              <option value="high">High detail</option>
+            </select>
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Detail level</span>
+            <select
+              value={detailLevel}
+              onChange={(event) =>
+                setDetailLevel(event.target.value as "low" | "balanced" | "high")
+              }
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            >
+              <option value="low">Low</option>
+              <option value="balanced">Balanced</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <label className="space-y-1 text-[11px]">
+            <span className="block font-medium">Refinement limit (0–3)</span>
+            <input
+              type="number"
+              min={0}
+              max={3}
+              value={iterationLimit}
+              onChange={(event) =>
+                setIterationLimit(Math.max(0, Math.min(3, Number(event.target.value))))
+              }
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            />
+          </label>
+        </div>
+        <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={referenceImageUsage}
+            onChange={(event) => setReferenceImageUsage(event.target.checked)}
+            className="accent-primary"
+          />
+          Use supplied reference images only when the selected tool's live schema supports them
+        </label>
+        <button
+          type="button"
+          onClick={handlePlanModel}
+          className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+        >
+          Analyze Model
+        </button>
+        {modelPlanError ? (
+          <p role="alert" className="text-xs text-destructive">
+            {modelPlanError}
+          </p>
+        ) : null}
+        {modelPlan ? (
+          <div className="space-y-3 rounded-md border border-border/60 bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold">
+                {modelPlan.model.category.replace(/_/g, " ")} · {modelPlan.model.complexity} ·{" "}
+                {modelPlan.model.dimensionsStuds.join(" × ")} studs (
+                {modelPlan.model.dimensionSource})
+              </p>
+              <span className="rounded border border-border px-2 py-0.5 text-[10px]">
+                {modelPlan.selectedStrategy?.replace(/_/g, " ") ?? "No supported route"}
+              </span>
+            </div>
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Strategy evaluation
+              </p>
+              <ul className="mt-1 grid gap-1 sm:grid-cols-2">
+                {modelPlan.strategyCandidates.map((candidate) => (
+                  <li
+                    key={candidate.strategy}
+                    className="rounded border border-border/50 p-2 text-[10px]"
+                  >
+                    <div className="flex justify-between gap-2">
+                      <span className="font-medium">{candidate.strategy.replace(/_/g, " ")}</span>
+                      <span>{candidate.available ? `${candidate.score}/100` : "Unavailable"}</span>
+                    </div>
+                    <p className="mt-1 text-muted-foreground">{candidate.rationale}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Components and task dependencies
+              </p>
+              <ul className="mt-1 space-y-1">
+                {modelPlan.assembly.components.map((component) => (
+                  <li
+                    key={component.id}
+                    className="rounded border border-border/50 px-2 py-1.5 text-[10px]"
+                  >
+                    <span className="font-medium">{component.name}</span>
+                    <span className="text-muted-foreground">
+                      {" "}
+                      · {component.dimensionsStuds.join(" × ")} studs · {component.purpose}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <ol className="mt-2 grid gap-1 sm:grid-cols-2">
+                {modelPlan.assembly.tasks.map((task) => (
+                  <li key={task.id} className="text-[10px] text-muted-foreground">
+                    {task.title}: {task.status.replace(/_/g, " ")}
+                    {task.dependencies.length > 0 ? ` · after ${task.dependencies.join(", ")}` : ""}
+                  </li>
+                ))}
+              </ol>
+              <p className="mt-2 text-[10px] text-muted-foreground">
+                Ready now: {modelPlan.assembly.initialReadiness.readyTaskIds.join(", ") || "none"} ·{" "}
+                write concurrency capped at {modelPlan.assembly.dependencyGraph.concurrencyLimit}
+              </p>
+            </div>
+            <p className="text-[10px] text-amber-700 dark:text-amber-300">
+              Geometry, materials, spatial alignment, and visual QA remain uninspected until actual
+              Blender/Studio results are returned.
+              {modelPlan.validation.note ? ` ${modelPlan.validation.note}` : ""}
+            </p>
+          </div>
+        ) : null}
+      </section>
+
       {/* Visual Planner & Prompt Intelligence Section */}
       <section className="rounded-lg border border-border/70 p-4 bg-card space-y-4">
         <div className="flex items-center gap-2">
@@ -516,8 +1018,9 @@ export default function VisualIntelligenceTab() {
           <h3 className="text-sm font-medium">AI Visual Scene Planner & Prompt Intelligence</h3>
         </div>
         <p className="text-xs text-muted-foreground">
-          Enter an environment or building description to preview the structured scene production
-          plan, enhanced generation prompt, and 4-tier asset decision routing.
+          Preview a local scene draft and enhanced prompt. This preview does not inspect live Studio
+          tools or execute changes; chat-time recommendations use the tools Studio actually
+          advertises.
         </p>
         <div className="flex gap-2">
           <input
@@ -609,7 +1112,7 @@ export default function VisualIntelligenceTab() {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Boxes className="text-emerald-500" size={16} />
-            <h3 className="text-sm font-medium">Smart CC0 Asset Library</h3>
+            <h3 className="text-sm font-medium">Verified Local Asset Library</h3>
           </div>
           <span className="text-xs text-muted-foreground">
             {filteredAssets.length} verified asset(s)
@@ -623,7 +1126,7 @@ export default function VisualIntelligenceTab() {
               type="text"
               value={libraryQuery}
               onChange={(e) => setLibraryQuery(e.target.value)}
-              placeholder="Search local CC0 assets & materials..."
+              placeholder="Search verified local assets..."
               className="w-full rounded-md border border-input bg-background pl-7 pr-3 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
             />
           </div>
@@ -668,6 +1171,12 @@ export default function VisualIntelligenceTab() {
               </div>
             </div>
           ))}
+          {filteredAssets.length === 0 ? (
+            <p className="col-span-full rounded-md border border-dashed border-border/70 p-3 text-xs text-muted-foreground">
+              No assets with verified local files, provenance, and license metadata are indexed.
+              Search available assets through Studio MCP when working on a scene.
+            </p>
+          ) : null}
         </div>
       </section>
 
@@ -696,13 +1205,16 @@ export default function VisualIntelligenceTab() {
         </ul>
       </section>
 
-      {/* Generation Jobs Section */}
+      {/* Generation Tool Activity Section */}
       {report.generationJobs.length > 0 ? (
         <section>
           <h3 className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Clock3 aria-hidden="true" size={12} />
-            Generation Jobs
+            Generation MCP Activity
           </h3>
+          <p className="mb-2 text-[10px] leading-4 text-muted-foreground">
+            This reflects live MCP calls only; asynchronous Studio job handles are not tracked.
+          </p>
           <ul className="space-y-1.5">
             {report.generationJobs.slice(0, 8).map((job) => (
               <li
@@ -713,12 +1225,12 @@ export default function VisualIntelligenceTab() {
                 {job.status === "running" ? (
                   <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-500" />
-                    Running
+                    Call running
                   </span>
                 ) : job.status === "failed" ? (
-                  <span className="text-red-600 dark:text-red-400">Failed</span>
+                  <span className="text-red-600 dark:text-red-400">Call failed</span>
                 ) : (
-                  <span className="text-muted-foreground">Done</span>
+                  <span className="text-muted-foreground">Call completed</span>
                 )}
                 <span className="shrink-0 tabular-nums text-muted-foreground">
                   {new Date(job.startedAt).toLocaleTimeString([], {

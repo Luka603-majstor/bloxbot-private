@@ -130,6 +130,15 @@ export const AssetManagerStatusSchema = Schema.Struct({
 });
 export type AssetManagerStatus = typeof AssetManagerStatusSchema.Type;
 
+export const LiveBlenderMcpStatusSchema = Schema.Struct({
+  state: Schema.Literal("disconnected", "connecting", "connected", "unavailable"),
+  blenderVersion: Schema.NullOr(Schema.String),
+  toolCount: Schema.Number.pipe(Schema.int(), Schema.nonNegative()),
+  toolNames: Schema.Array(Schema.String),
+  message: Schema.String,
+});
+export type LiveBlenderMcpStatus = typeof LiveBlenderMcpStatusSchema.Type;
+
 export const AssetTaskSchema = Schema.Struct({
   id: Schema.String,
   kind: Schema.String,
@@ -319,6 +328,11 @@ export interface DesktopApi {
   listWorldAreas(): Promise<readonly WorldArea[]>;
   getWorldArea(areaKey: string): Promise<WorldArea>;
   getAssetHistory(assetId: string): Promise<readonly AssetVersion[]>;
+  getManagedAssetPreview(assetId: string): Promise<string>;
+  getManagedAssetModel(assetId: string): Promise<Uint8Array>;
+  getLiveBlenderMcpStatus(): Promise<LiveBlenderMcpStatus>;
+  connectLiveBlenderMcp(): Promise<LiveBlenderMcpStatus>;
+  disconnectLiveBlenderMcp(): Promise<LiveBlenderMcpStatus>;
   importManagedAsset(): Promise<AssetImportResult | null>;
   exportManagedAsset(assetId: string): Promise<boolean>;
   createAssetTask(task: {

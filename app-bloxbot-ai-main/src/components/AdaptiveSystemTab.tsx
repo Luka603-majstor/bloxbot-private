@@ -1,8 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Cpu, RefreshCw, Square, Workflow } from "lucide-react";
 import { useState } from "react";
-
+import { BlenderModelPreview } from "@/components/BlenderModelPreview";
 import { ADAPTIVE_AGENTS } from "@/lib/adaptiveAgents";
+import {
+  BLENDER_ASSET_PROFILES,
+  BLENDER_PROFILE_FLOORS,
+  BLENDER_PROP_PROFILES,
+  type BlenderAssetProfile,
+} from "@/lib/blenderAssetProfiles";
 import { desktop } from "@/lib/desktop";
 import type { AdaptiveSystemReport } from "@/types/adaptive";
 import type { AssetRecord, AssetTask, WorldArea } from "@/types/desktop";
@@ -20,14 +26,14 @@ const taskKinds = [
   ["luau.module", "Luau module scaffold"],
   ["qa.static", "Static asset and Luau QA"],
   ["performance.report", "Local performance report"],
-  ["blender.mesh", "Blender mesh (procedural fallback)"],
+  ["blender.mesh", "Blender primitive or vehicle mesh"],
+  ["blender.asset", "Profile-based Blender asset"],
   ["triposr.image_to_3d", "TripoSR image to 3D"],
   ["material_maker.export", "Material Maker .ptex export"],
   ["orchestration.city", "Coordinated city task"],
 ] as const;
 
 type BlenderFormat = "glb" | "fbx" | "both";
-
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -40,6 +46,7 @@ function taskParameters(
   prompt: string,
   blenderShape: string,
   blenderFormat: BlenderFormat,
+  blenderAsset: Record<string, unknown>,
   assetId: string,
   audioDuration: number,
   worldTheme: string,
@@ -83,6 +90,8 @@ function taskParameters(
         size: blenderShape === "electric_bike" ? 2.7 : blenderShape === "scooter" ? 2 : 2,
         format: blenderFormat,
       };
+    case "blender.asset":
+      return blenderAsset;
     case "triposr.image_to_3d":
     case "material_maker.export":
       return { asset_id: assetId };
@@ -101,6 +110,12 @@ function ErrorMessage({ message }: { message?: string }) {
   ) : null;
 }
 
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 function TaskRow({
   task,
   onCancel,
@@ -110,6 +125,42 @@ function TaskRow({
   onCancel: (taskId: string) => void;
   cancelling: boolean;
 }) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [modelPreviewOpen, setModelPreviewOpen] = useState(false);
+  const result = recordValue(task.result);
+  const previewAsset = recordValue(result?.preview_asset);
+  const modelAsset = recordValue(result?.asset);
+  const previewAssetId =
+    typeof previewAsset?.id === "string" && /^[a-f0-9]{32}$/.test(previewAsset.id)
+      ? previewAsset.id
+      : null;
+  const modelAssetId =
+    typeof modelAsset?.id === "string" &&
+    /^[a-f0-9]{32}$/.test(modelAsset.id) &&
+    (modelAsset.media_type === "model/gltf-binary" ||
+      (typeof modelAsset.file_name === "string" &&
+        modelAsset.file_name.toLowerCase().endsWith(".glb")))
+      ? modelAsset.id
+      : null;
+  const preview = useQuery({
+    queryKey: ["asset-manager-preview", previewAssetId],
+    queryFn: async () => {
+      if (!previewAssetId) throw new Error("The generated preview reference is invalid.");
+      return desktop.getManagedAssetPreview(previewAssetId);
+    },
+    enabled: previewOpen && previewAssetId !== null,
+    staleTime: 5 * 60_000,
+  });
+  const modelPreview = useQuery({
+    queryKey: ["asset-manager-model-preview", modelAssetId],
+    queryFn: async () => {
+      if (!modelAssetId) throw new Error("The generated GLB reference is invalid.");
+      return desktop.getManagedAssetModel(modelAssetId);
+    },
+    enabled: modelPreviewOpen && modelAssetId !== null,
+    staleTime: 5 * 60_000,
+  });
+
   return (
     <li className="rounded-md border p-3">
       <div className="flex items-start justify-between gap-3">
@@ -136,6 +187,38 @@ function TaskRow({
         ) : null}
       </div>
       <p className="mt-2 text-sm text-muted-foreground">{task.error || task.message}</p>
+      {modelAssetId ? (
+        <details
+          className="mt-2"
+          onToggle={(event) => setModelPreviewOpen(event.currentTarget.open)}
+        >
+          <summary className="cursor-pointer text-xs text-muted-foreground">
+            Interactive 3D preview
+          </summary>
+          {modelPreview.isLoading ? (
+            <p className="mt-2 text-xs text-muted-foreground">Loading validated GLB…</p>
+          ) : modelPreview.data ? (
+            <BlenderModelPreview bytes={modelPreview.data} name={task.name} />
+          ) : null}
+          <ErrorMessage message={modelPreview.error?.message} />
+        </details>
+      ) : null}
+      {previewAssetId ? (
+        <details className="mt-2" onToggle={(event) => setPreviewOpen(event.currentTarget.open)}>
+          <summary className="cursor-pointer text-xs text-muted-foreground">Visual preview</summary>
+          {preview.isLoading ? (
+            <p className="mt-2 text-xs text-muted-foreground">Loading generated preview…</p>
+          ) : preview.data ? (
+            <img
+              className="mt-2 max-h-80 w-full rounded border bg-muted object-contain"
+              src={preview.data}
+              alt={`Blender preview for ${task.name}`}
+              loading="lazy"
+            />
+          ) : null}
+          <ErrorMessage message={preview.error?.message} />
+        </details>
+      ) : null}
       {task.result !== null ? (
         <details className="mt-2">
           <summary className="cursor-pointer text-xs text-muted-foreground">Task result</summary>
@@ -223,6 +306,13 @@ function AdaptiveSystemTab() {
   const [taskPrompt, setTaskPrompt] = useState("Suggest a compact Roblox city layout.");
   const [blenderShape, setBlenderShape] = useState("electric_bike");
   const [blenderFormat, setBlenderFormat] = useState<BlenderFormat>("both");
+  const [blenderAssetProfile, setBlenderAssetProfile] =
+    useState<BlenderAssetProfile>("european_house");
+  const [blenderAssetStyle, setBlenderAssetStyle] = useState("european");
+  const [blenderAssetWidth, setBlenderAssetWidth] = useState(18);
+  const [blenderAssetHeight, setBlenderAssetHeight] = useState(12);
+  const [blenderAssetDepth, setBlenderAssetDepth] = useState(14);
+  const [blenderAssetFloors, setBlenderAssetFloors] = useState(2);
   const [selectedAssetId, setSelectedAssetId] = useState("");
   const [audioDuration, setAudioDuration] = useState(4);
   const [agentDependsOn, setAgentDependsOn] = useState<string[]>([]);
@@ -232,6 +322,7 @@ function AdaptiveSystemTab() {
   const [worldSeed, setWorldSeed] = useState(7);
   const [studioId, setStudioId] = useState("");
   const [agentId, setAgentId] = useState<string>("world-ai");
+  const [audioAgentOutput, setAudioAgentOutput] = useState<"tone" | "module">("tone");
   const [agentTaskName, setAgentTaskName] = useState("Specialist task");
   const {
     data: report,
@@ -310,6 +401,15 @@ function AdaptiveSystemTab() {
           taskPrompt,
           blenderShape,
           blenderFormat,
+          {
+            profile: blenderAssetProfile,
+            style: blenderAssetStyle,
+            width: blenderAssetWidth,
+            height: blenderAssetHeight,
+            depth: blenderAssetDepth,
+            floors: blenderAssetFloors,
+            format: blenderFormat,
+          },
           selectedAssetId,
           audioDuration,
           worldTheme,
@@ -324,11 +424,42 @@ function AdaptiveSystemTab() {
     mutationFn: () =>
       desktop.createAgentTask(agentId, {
         name: agentTaskName,
-        input: {},
+        input:
+          agentId === "3d-ai"
+            ? {
+                profile: blenderAssetProfile,
+                style: blenderAssetStyle,
+                width: blenderAssetWidth,
+                height: blenderAssetHeight,
+                depth: blenderAssetDepth,
+                floors: blenderAssetFloors,
+                format: blenderFormat,
+              }
+            : agentId === "audio-ai" && audioAgentOutput === "module"
+              ? { template: "audio" }
+              : {},
         ...(agentDependsOn.length ? { depends_on: agentDependsOn } : {}),
       }),
     onSuccess: refreshLocalData,
   });
+  const blenderDimensionFields = [
+    { label: "Width", value: blenderAssetWidth, setValue: setBlenderAssetWidth, min: 4, max: 64 },
+    {
+      label: "Height",
+      value: blenderAssetHeight,
+      setValue: setBlenderAssetHeight,
+      min: 4,
+      max: 80,
+    },
+    { label: "Depth", value: blenderAssetDepth, setValue: setBlenderAssetDepth, min: 4, max: 64 },
+    {
+      label: "Floors",
+      value: blenderAssetFloors,
+      setValue: setBlenderAssetFloors,
+      min: 1,
+      max: 12,
+    },
+  ] as const;
   const cancelTask = useMutation({
     mutationFn: (id: string) => desktop.cancelAssetTask(id),
     onSuccess: refreshLocalData,
@@ -347,7 +478,7 @@ function AdaptiveSystemTab() {
         <div>
           <h2 className="text-lg font-semibold">Adaptive AI</h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            Hardware diagnostics, ten bounded specialist agents, and an optional local asset
+            Hardware diagnostics, twelve bounded specialist agents, and an optional local asset
             execution service.
           </p>
         </div>
@@ -842,34 +973,103 @@ function AdaptiveSystemTab() {
                   </p>
                 ) : null}
                 {taskKind === "blender.mesh" ? (
+                  <label className="block text-xs text-muted-foreground">
+                    Model
+                    <select
+                      className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
+                      value={blenderShape}
+                      onChange={(event) => setBlenderShape(event.target.value)}
+                    >
+                      <option value="electric_bike">Electric bicycle</option>
+                      <option value="scooter">Electric scooter</option>
+                      <option value="cube">Cube</option>
+                      <option value="sphere">Sphere</option>
+                      <option value="cylinder">Cylinder</option>
+                    </select>
+                  </label>
+                ) : null}
+                {taskKind === "blender.asset" ? (
                   <>
                     <label className="block text-xs text-muted-foreground">
-                      Model
+                      Asset profile
                       <select
                         className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
-                        value={blenderShape}
-                        onChange={(event) => setBlenderShape(event.target.value)}
+                        value={blenderAssetProfile}
+                        onChange={(event) => {
+                          const profile = event.target.value as BlenderAssetProfile;
+                          setBlenderAssetProfile(profile);
+                          if (BLENDER_PROP_PROFILES.has(profile)) {
+                            setBlenderAssetWidth(4);
+                            setBlenderAssetHeight(4);
+                            setBlenderAssetDepth(4);
+                            setBlenderAssetFloors(1);
+                            return;
+                          }
+                          const floors = BLENDER_PROFILE_FLOORS[profile] ?? 2;
+                          setBlenderAssetWidth(18);
+                          setBlenderAssetHeight(Math.max(12, floors * 3.2 + 1.5));
+                          setBlenderAssetDepth(14);
+                          setBlenderAssetFloors(floors);
+                        }}
                       >
-                        <option value="electric_bike">Electric bicycle</option>
-                        <option value="scooter">Electric scooter</option>
-                        <option value="cube">Cube</option>
-                        <option value="sphere">Sphere</option>
-                        <option value="cylinder">Cylinder</option>
+                        {BLENDER_ASSET_PROFILES.map((profile) => (
+                          <option key={profile} value={profile}>
+                            {profile.replace(/_/g, " ")}
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <label className="block text-xs text-muted-foreground">
-                      Export format
+                      Architectural style
                       <select
                         className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
-                        value={blenderFormat}
-                        onChange={(event) => setBlenderFormat(event.target.value as BlenderFormat)}
+                        value={blenderAssetStyle}
+                        onChange={(event) => setBlenderAssetStyle(event.target.value)}
                       >
-                        <option value="both">GLB and FBX</option>
-                        <option value="glb">GLB</option>
-                        <option value="fbx">FBX</option>
+                        {["modern", "european", "traditional", "industrial", "urban", "rustic"].map(
+                          (style) => (
+                            <option key={style} value={style}>
+                              {style}
+                            </option>
+                          ),
+                        )}
                       </select>
                     </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {blenderDimensionFields.map(({ label, value, setValue, min, max }) => (
+                        <label key={label} className="block text-xs text-muted-foreground">
+                          {label}
+                          <input
+                            type="number"
+                            min={min}
+                            max={max}
+                            step={label === "Floors" ? 1 : 0.5}
+                            value={value}
+                            onChange={(event) => setValue(Number(event.target.value))}
+                            className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Uses fixed, validated Blender templates. Generated files stay local for
+                      review; Studio import, upload, and publishing are separate approval steps.
+                    </p>
                   </>
+                ) : null}
+                {taskKind === "blender.mesh" || taskKind === "blender.asset" ? (
+                  <label className="block text-xs text-muted-foreground">
+                    Export format
+                    <select
+                      className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
+                      value={blenderFormat}
+                      onChange={(event) => setBlenderFormat(event.target.value as BlenderFormat)}
+                    >
+                      <option value="both">GLB and FBX</option>
+                      <option value="glb">GLB</option>
+                      <option value="fbx">FBX</option>
+                    </select>
+                  </label>
                 ) : null}
                 {taskKind === "text.generate" && !system.data?.ollama.available ? (
                   <p className="text-xs text-muted-foreground">
@@ -939,6 +1139,21 @@ function AdaptiveSystemTab() {
                             {task.name} · {task.status}
                           </option>
                         ))}
+                    </select>
+                  </label>
+                ) : null}
+                {agentId === "audio-ai" ? (
+                  <label className="block text-xs text-muted-foreground">
+                    Audio output
+                    <select
+                      className="mt-1 block w-full rounded-md border bg-background p-2 text-sm text-foreground"
+                      value={audioAgentOutput}
+                      onChange={(event) =>
+                        setAudioAgentOutput(event.target.value === "module" ? "module" : "tone")
+                      }
+                    >
+                      <option value="tone">Procedural WAV tone</option>
+                      <option value="module">Roblox Sound service module</option>
                     </select>
                   </label>
                 ) : null}

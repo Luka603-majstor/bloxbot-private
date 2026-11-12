@@ -25,13 +25,15 @@ from .storage import AssetStore, canonical_hash
 
 SERVICE_VERSION = "1.0.0"
 AGENTS = {
-    "world-ai": {"description": "Terrain, cities, maps, and traversal.", "task_kind": "mesh.city"},
-    "3d-ai": {"description": "Roblox-compatible procedural meshes and models.", "task_kind": "blender.mesh"},
+    "world-ai": {"description": "Environment art direction, terrain, cities, maps, and traversal.", "task_kind": "mesh.city"},
+    "3d-ai": {"description": "Roblox-compatible, profile-driven Blender assets.", "task_kind": "blender.asset"},
     "character-ai": {"description": "NPC rig and character module scaffolds.", "task_kind": "luau.module"},
     "gameplay-ai": {"description": "Server-authoritative gameplay module scaffolds.", "task_kind": "luau.module"},
     "graphics-ai": {"description": "Procedural PBR material map generation.", "task_kind": "texture.pbr"},
-    "animation-ai": {"description": "Animation module scaffolds and static validation.", "task_kind": "luau.module"},
+    "animation-ai": {"description": "Rig-aware animation controller scaffolds and static validation.", "task_kind": "luau.module"},
     "audio-ai": {"description": "Local procedural audio and supported WAV processing.", "task_kind": "audio.tone"},
+    "vfx-ai": {"description": "Reusable, bounded Roblox VFX module scaffolds.", "task_kind": "luau.module"},
+    "ui-ai": {"description": "Responsive Roblox UI module scaffolds.", "task_kind": "luau.module"},
     "scripting-ai": {"description": "Validated Luau module scaffolds; source is never executed.", "task_kind": "luau.module"},
     "qa-ai": {"description": "Static asset and Luau checks; no game runtime execution.", "task_kind": "qa.static"},
     "optimization-ai": {"description": "Local process, hardware, asset, and cache measurements.", "task_kind": "performance.report"},
@@ -40,16 +42,32 @@ AGENT_TEMPLATES = {
     "character-ai": "npc",
     "gameplay-ai": "gameplay",
     "animation-ai": "animation",
+    "vfx-ai": "vfx",
+    "ui-ai": "ui",
     "scripting-ai": "empty",
 }
 AGENT_INPUT_FIELDS = {
     "world-ai": {"grid", "spacing"},
-    "3d-ai": {"shape", "size"},
+    "3d-ai": {
+        "shape",
+        "size",
+        "profile",
+        "style",
+        "width",
+        "height",
+        "depth",
+        "floors",
+        "format",
+        "seed",
+        "features",
+    },
     "character-ai": set(),
     "gameplay-ai": set(),
     "graphics-ai": {"resolution", "seed"},
     "animation-ai": set(),
-    "audio-ai": {"frequency", "duration", "volume"},
+    "audio-ai": {"frequency", "duration", "volume", "template"},
+    "vfx-ai": set(),
+    "ui-ai": set(),
     "scripting-ai": set(),
     "qa-ai": {"asset_ids"},
     "optimization-ai": set(),
@@ -510,7 +528,33 @@ async def create_agent_task(agent_id: str, payload: AgentTaskCreate, request: Re
     elif agent_id == "optimization-ai":
         parameters = {}
     elif agent_id == "audio-ai":
-        parameters = {key: payload.input[key] for key in ("frequency", "duration", "volume") if key in payload.input}
+        if payload.input.get("template") == "audio":
+            kind = "luau.module"
+            parameters = {"template": "audio"}
+        elif "template" in payload.input:
+            raise HTTPException(status_code=422, detail="audio-ai template must be 'audio' when requested.")
+        else:
+            parameters = {key: payload.input[key] for key in ("frequency", "duration", "volume") if key in payload.input}
+    elif agent_id == "3d-ai":
+        legacy_model_fields = {"shape", "size"}
+        if legacy_model_fields.intersection(payload.input):
+            if set(payload.input) - legacy_model_fields - {"format"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Legacy shape/size inputs cannot be mixed with profile-based Blender inputs.",
+                )
+            kind = "blender.mesh"
+            parameters = {
+                key: payload.input[key]
+                for key in ("shape", "size", "format")
+                if key in payload.input
+            }
+        else:
+            parameters = {
+                key: payload.input[key]
+                for key in AGENT_INPUT_FIELDS[agent_id] - {"shape", "size"}
+                if key in payload.input
+            }
     elif template:
         parameters = {"template": template}
     else:

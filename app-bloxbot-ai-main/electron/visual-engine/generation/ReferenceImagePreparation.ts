@@ -1,5 +1,9 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
+import {
+  readReferenceInputShape,
+  type ReferenceInputShape,
+} from "../../../src/lib/referenceImageSchema";
 import { mcpData, mcpError } from "../../studioQueries";
 
 /** Image container formats a reference image can arrive in. */
@@ -32,40 +36,8 @@ export interface ReferenceImagePreparationOptions {
   targetTool: string;
 }
 
-/** How the target tool wants images referenced, read from its real schema. */
-export interface ReferenceInputShape {
-  /** Argument that carries the images. */
-  argument: string;
-  /** True when the schema expects an array of ids rather than one id. */
-  multiple: boolean;
-  /** True when the schema accepts URLs directly, so storing is unnecessary. */
-  acceptsUrls: boolean;
-}
-
-/**
- * Reads the reference-image input from a tool's advertised input schema.
- * Returns null when the tool documents no such input — the caller must then skip
- * images instead of sending an argument the server would reject.
- */
-export function readReferenceInputShape(inputSchema: unknown): ReferenceInputShape | null {
-  if (inputSchema === null || typeof inputSchema !== "object") return null;
-  const properties = (inputSchema as { properties?: unknown }).properties;
-  if (properties === null || typeof properties !== "object") return null;
-
-  for (const [name, rawSchema] of Object.entries(properties as Record<string, unknown>)) {
-    if (!/image|texture|reference/i.test(name)) continue;
-    if (rawSchema === null || typeof rawSchema !== "object") continue;
-    const schema = rawSchema as { type?: unknown; items?: unknown; format?: unknown };
-    const isArray = schema.type === "array";
-    const describesUrl = /uri|url/i.test(String(schema.format ?? ""));
-    return {
-      argument: name,
-      multiple: isArray,
-      acceptsUrls: describesUrl,
-    };
-  }
-  return null;
-}
+export { readReferenceInputShape };
+export type { ReferenceInputShape };
 
 function extensionOf(location: string): string | null {
   const match = /\.([a-z0-9]+)(?:\?.*)?$/i.exec(location);

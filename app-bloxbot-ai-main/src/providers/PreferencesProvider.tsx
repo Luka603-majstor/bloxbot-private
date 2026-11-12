@@ -17,7 +17,7 @@ import {
 import { type AppConfig, loadConfig, patchConfig } from "@/lib/config";
 import { notify, setNotificationPreferences } from "@/lib/notifications";
 import { qk } from "@/lib/queryKeys";
-import { splitModelKey } from "@/lib/splitModelKey";
+import { AUTO_MODEL_KEY, splitModelKey } from "@/lib/splitModelKey";
 import type { NotificationKinds } from "@/types/desktop";
 
 interface NotificationPreferences {
@@ -172,6 +172,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   // Restore a valid last-used model and clear selections whose provider disconnected.
   useEffect(() => {
     if (!configData) return;
+    if (selectedModel === AUTO_MODEL_KEY) return;
     if (selectedModel && !connectedProviders.includes(splitModelKey(selectedModel)[0])) {
       setSelectedModelState(null);
       setSelectedVariantState(null);

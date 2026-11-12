@@ -6,6 +6,7 @@ export interface SecurityIssue {
 }
 
 export interface SecurityInspectionReport {
+  /** Heuristic only: true means no listed high-severity pattern was found, not that the script is safe. */
   safeToUse: boolean;
   scriptCount: number;
   hasExecutableCode: boolean;
@@ -59,12 +60,12 @@ const SUSPICIOUS_PATTERNS: readonly {
 ];
 
 /**
- * Inspects third-party models or Luau scripts for security risks before insertion.
- * Guarantees untrusted scripts from third-party models do not compromise the game.
+ * Inspects third-party models or Luau scripts for known suspicious patterns.
+ * This heuristic does not guarantee that a model or script is safe.
  */
 export class AssetSecurityInspector {
   /**
-   * Inspects Lua source code found inside an imported model.
+   * Heuristically scans Luau source; a clean report is not a safety certification.
    */
   inspectScriptSource(scriptName: string, source: string): SecurityInspectionReport {
     const issues: SecurityIssue[] = [];
@@ -93,12 +94,26 @@ export class AssetSecurityInspector {
   }
 
   /**
-   * Generates Luau code to inspect and neutralize unverified scripts inside a newly inserted Model.
+   * Generates Luau code to disable active scripts and remove scripts with suspicious names.
+   * This does not inspect module source or certify the model as safe.
    */
   generateSanitizationScript(modelPath: string): string {
+    const pathSegments = modelPath.split(".");
+    if (pathSegments[0] === "game") pathSegments.shift();
+    if (
+      pathSegments.length === 0 ||
+      pathSegments.some((segment) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(segment))
+    ) {
+      throw new TypeError("Model path must contain only dot-separated Luau instance names.");
+    }
+
     return `
-local model = ${modelPath}
-if not model or not model:IsA("Instance") then return "No target model" end
+local model = game
+for _, name in ipairs({${pathSegments.map((segment) => `"${segment}"`).join(", ")}}) do
+  model = model:FindFirstChild(name)
+  if not model then return "No target model" end
+end
+if not model:IsA("Instance") then return "No target model" end
 
 local removedCount = 0
 local disabledCount = 0
@@ -119,7 +134,7 @@ for _, descendant in ipairs(model:GetDescendants()) do
   end
 end
 
-return string.format("Secured model: %d scripts disabled, %d suspicious scripts removed", disabledCount, removedCount)
+return string.format("%d active scripts disabled, %d suspiciously named scripts removed", disabledCount, removedCount)
 `.trim();
   }
 }

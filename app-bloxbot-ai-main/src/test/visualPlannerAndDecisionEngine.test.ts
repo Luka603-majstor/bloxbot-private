@@ -1,3 +1,6 @@
+const webcrypto = globalThis.crypto;
+
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { AssetDecisionEngine } from "../../electron/visual-engine/decision/AssetDecisionEngine";
 import { AssetSecurityInspector } from "../../electron/visual-engine/decision/AssetSecurityInspector";
@@ -7,18 +10,16 @@ import {
   isPermissionError,
   sanitizeArgumentsForLogging,
 } from "../../electron/visual-engine/mcp/RobloxPermissions";
-import { RobloxStudioDiscovery } from "../../electron/visual-engine/mcp/RobloxStudioDiscovery";
 import { RobloxStudioSessionManager } from "../../electron/visual-engine/mcp/RobloxStudioSessionManager";
 import { RobloxCapabilityRegistry } from "../../electron/visual-engine/mcp/RobloxToolRegistry";
-import {
-  parseToolInputSchema,
-  validateToolArguments,
-} from "../../electron/visual-engine/mcp/RobloxToolSchemas";
+import { validateToolArguments } from "../../electron/visual-engine/mcp/RobloxToolSchemas";
+import { planVisualScene } from "../../electron/visual-engine/VisualScenePlanningTool";
 import {
   DEFAULT_LIBRARY_INDEX,
   detectPromptCategory,
   enhanceVisualPrompt,
   generateControlledVariations,
+  type LibraryAssetEntry,
   SmartAssetLibrary,
   VisualScenePlanner,
   validateBuildingComposition,
@@ -37,6 +38,7 @@ describe("VisualScenePlanner", () => {
     );
 
     expect(plan.title).toBeDefined();
+    expect(plan.primaryAssetType).toBe("complete_scene");
     expect(plan.realismLevel).toBe("photorealistic");
     expect(plan.dimensions.size).toEqual([256, 128, 256]);
     expect(plan.environment.architecturalStyle).toBe("European Traditional");
@@ -52,7 +54,51 @@ describe("VisualScenePlanner", () => {
     const plan = planner.planScene("A tranquil forest with oak trees and a stream");
     expect(plan.environment.vegetation.density).toBe("dense");
     expect(plan.environment.vegetation.treeVarieties.length).toBeGreaterThan(1);
+    expect(plan.primaryAssetType).toBe("complete_scene");
+    expect(plan.buildings).toHaveLength(0);
+    expect(plan.environment.roadsAndPathways.hasRoads).toBe(false);
     expect(plan.assetRequests.some((r) => r.category === "nature")).toBe(true);
+  });
+
+  it("plans a standalone building without adding unrelated scene assets", () => {
+    const plan = planner.planScene("A realistic European house");
+    expect(plan.primaryAssetType).toBe("building");
+    expect(plan.assetRequests.map((request) => request.assetType)).toEqual(["building"]);
+    expect(plan.sections).toHaveLength(1);
+  });
+
+  it("distinguishes modular components and animations from buildings and characters", () => {
+    expect(planner.planScene("A modular wall segment").primaryAssetType).toBe("modular_component");
+    expect(planner.planScene("An NPC character walk cycle animation").primaryAssetType).toBe(
+      "animation",
+    );
+  });
+
+  it("plans an interior as a scene without adding an unrelated building shell", () => {
+    const plan = planner.planScene("A modern apartment living room interior");
+    expect(plan.primaryAssetType).toBe("complete_scene");
+    expect(plan.buildings).toHaveLength(0);
+    expect(plan.assetRequests).toHaveLength(1);
+    expect(plan.assetRequests[0].category).toBe("interiors");
+  });
+});
+
+describe("VisualScenePlanningTool", () => {
+  it("returns resolved asset requests without assuming unavailable tools", () => {
+    const result = planVisualScene({ prompt: "A quiet forest with varied oak trees" }, []);
+    const content = result.content[0];
+    expect(content?.type).toBe("text");
+    if (content?.type !== "text") throw new Error("Expected a text planning result.");
+
+    const payload = JSON.parse(content.text);
+    expect(payload.planningOnly).toBe(true);
+    expect(payload.scene.assetRequests.length).toBeGreaterThan(0);
+    expect(
+      payload.scene.assetRequests.every(
+        (request: { strategy: string }) => request.strategy === "strategy_unavailable",
+      ),
+    ).toBe(true);
+    expect(payload.scene.assetRequests[0].selectedToolOrSource).toBeUndefined();
   });
 });
 
@@ -191,7 +237,7 @@ describe("AssetDecisionEngine", () => {
 
   function makeContext(options: { usableTools?: string[]; blenderAvailable?: boolean }) {
     const registry = new RobloxCapabilityRegistry("roblox-studio");
-    const tools = (options.usableTools ?? []).map((name) => ({
+    const tools: Tool[] = (options.usableTools ?? []).map((name) => ({
       name,
       description: `${name} tool`,
       inputSchema: {
@@ -200,7 +246,7 @@ describe("AssetDecisionEngine", () => {
         required: ["studio_id"],
       },
     }));
-    registry.registerAdvertisedTools(tools as any);
+    registry.registerAdvertisedTools(tools);
 
     return {
       registry,
@@ -225,7 +271,7 @@ describe("AssetDecisionEngine", () => {
     expect(decision.recommendedTool).toBe("generate_scene");
   });
 
-  it("routes complete scene requests to modular assembly when generate_scene is unsupported (Strategy D)", () => {
+  it("reports no verified strategy when no compatible generation tool is advertised", () => {
     const ctx = makeContext({ usableTools: ["script_read"] });
     const decision = engine.decideStrategy(
       {
@@ -236,8 +282,42 @@ describe("AssetDecisionEngine", () => {
       },
       ctx,
     );
-    expect(decision.strategy).toBe("strategy_d_modular");
-    expect(decision.recommendedTool).toBe("modular_assembler");
+    expect(decision.strategy).toBe("strategy_unavailable");
+    expect(decision.recommendedTool).toBe("unavailable");
+    expect(
+      decision.candidates.find((candidate) => candidate.strategy === "strategy_d_modular")
+        ?.reachable,
+    ).toBe(false);
+  });
+
+  it("does not treat Luau execution as a visual asset-generation fallback", () => {
+    const ctx = makeContext({ usableTools: ["execute_luau"] });
+    const decision = engine.decideStrategy(
+      {
+        name: "Urban Street",
+        assetType: "complete_scene",
+        prompt: "city street",
+        category: "urban",
+      },
+      ctx,
+    );
+    expect(decision.strategy).toBe("strategy_unavailable");
+    expect(decision.recommendedTool).toBe("unavailable");
+    expect(decision.reason).toContain("Do not construct this visual asset from primitive Parts");
+  });
+
+  it("does not route character creation to the unrelated avatar setup tool", () => {
+    const ctx = makeContext({ usableTools: ["auto_setup_avatar"] });
+    const decision = engine.decideStrategy(
+      {
+        name: "Explorer",
+        assetType: "character",
+        prompt: "A hiking NPC",
+        category: "characters",
+      },
+      ctx,
+    );
+    expect(decision.strategy).toBe("strategy_unavailable");
   });
 
   it("routes common props and nature to Strategy A (search_asset) to avoid primitive part spam", () => {
@@ -328,21 +408,59 @@ describe("AssetSecurityInspector", () => {
     expect(report.safeToUse).toBe(true);
     expect(report.issues).toHaveLength(0);
   });
+
+  it("only generates sanitization scripts for literal instance paths", () => {
+    const generated = inspector.generateSanitizationScript("game.Workspace.GeneratedModel");
+    expect(generated).toContain('ipairs({"Workspace", "GeneratedModel"})');
+    expect(() => inspector.generateSanitizationScript("Workspace.Model; require(123456)")).toThrow(
+      "Model path must contain only dot-separated Luau instance names.",
+    );
+  });
 });
 
 describe("SmartAssetLibrary", () => {
-  it("initializes with verified CC0 assets", () => {
-    const library = new SmartAssetLibrary(DEFAULT_LIBRARY_INDEX);
-    expect(library.getAllEntries().length).toBeGreaterThanOrEqual(5);
-
-    const roadAssets = library.listByCategory("roads");
-    expect(roadAssets.length).toBeGreaterThan(0);
-    expect(roadAssets[0].license.type).toBe("CC0");
+  const entry = (id: string, sha256: string): LibraryAssetEntry => ({
+    id,
+    name: "Stone road material",
+    category: "materials",
+    description: "Test entry",
+    tags: ["stone", "road"],
+    source: "bloxbot_builtin",
+    license: {
+      type: "CC0",
+      author: "Test fixture",
+      sourceUrl: "https://example.invalid",
+      commercialUseAllowed: true,
+      attributionRequired: false,
+    },
+    fileFormat: "glb",
+    fileSizeBytes: 1,
+    sha256,
   });
 
-  it("prevents duplicate assets by SHA-256 hash", () => {
+  it("does not claim bundled assets without verified files and provenance", () => {
     const library = new SmartAssetLibrary(DEFAULT_LIBRARY_INDEX);
-    const first = DEFAULT_LIBRARY_INDEX[0];
+    expect(DEFAULT_LIBRARY_INDEX).toEqual([]);
+    expect(library.getAllEntries()).toEqual([]);
+  });
+
+  it("computes actual SHA-256 digests", async () => {
+    const library = new SmartAssetLibrary([]);
+    const previousCrypto = globalThis.crypto;
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: webcrypto });
+    try {
+      await expect(library.computeHash("abc")).resolves.toBe(
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      );
+    } finally {
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: previousCrypto });
+    }
+  });
+
+  it("rejects malformed checksums and prevents duplicates by SHA-256", () => {
+    const library = new SmartAssetLibrary([]);
+    const first = entry("first", "a".repeat(64));
+    library.addEntry(first);
 
     const duplicateResult = library.addEntry({
       ...first,
@@ -350,10 +468,13 @@ describe("SmartAssetLibrary", () => {
     });
     expect(duplicateResult.added).toBe(false);
     expect(duplicateResult.duplicateId).toBe(first.id);
+    expect(() => library.addEntry(entry("invalid", "not-a-checksum"))).toThrow(
+      "Asset SHA-256 must be 64 hexadecimal characters.",
+    );
   });
 
   it("filters assets by category, keyword, and max triangles", () => {
-    const library = new SmartAssetLibrary(DEFAULT_LIBRARY_INDEX);
+    const library = new SmartAssetLibrary([entry("stone-road", "b".repeat(64))]);
     const results = library.search({
       keyword: "stone",
       category: "materials",
@@ -367,9 +488,14 @@ describe("SmartAssetLibrary", () => {
 describe("GenerationJobManager", () => {
   it("tracks jobs, prevents duplicate in-flight requests, and handles async polling", async () => {
     let callCount = 0;
+    let releaseGeneration = () => {};
+    const generationGate = new Promise<void>((resolve) => {
+      releaseGeneration = resolve;
+    });
     const mockCall = async (name: string) => {
       callCount += 1;
       if (name === "generate_mesh") {
+        await generationGate;
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ job_id: "server-job-99" }) }],
         };
@@ -384,15 +510,60 @@ describe("GenerationJobManager", () => {
       return { content: [{ type: "text" as const, text: "ok" }] };
     };
 
-    const manager = new GenerationJobManager(mockCall);
+    const manager = new GenerationJobManager(mockCall, (name) =>
+      name === "wait_job_finished"
+        ? {
+            name,
+            description: "Wait for an asynchronous generation job.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                studio_id: { type: "string" },
+                job_id: { type: "string" },
+              },
+              required: ["studio_id", "job_id"],
+            },
+          }
+        : undefined,
+    );
 
     const job1 = await manager.startJob("studio-1", "generate_mesh", "cyberpunk crate");
     expect(job1.id).toBeDefined();
     expect(job1.status).toBe("running");
 
-    // Second immediate call with identical parameters returns the existing running job
     const job2 = await manager.startJob("studio-1", "generate_mesh", "cyberpunk crate");
     expect(job2.id).toBe(job1.id);
+    expect(callCount).toBe(1);
+
+    releaseGeneration();
+    for (
+      let attempt = 0;
+      attempt < 10 && manager.getJob(job1.id)?.status === "running";
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(manager.getJob(job1.id)?.status).toBe("completed");
+  });
+
+  it("fails safely when an asynchronous job has no discovered wait tool schema", async () => {
+    const manager = new GenerationJobManager(
+      async (name) => ({
+        content: [
+          {
+            type: "text" as const,
+            text: name === "generate_mesh" ? JSON.stringify({ job_id: "server-job-100" }) : "",
+          },
+        ],
+      }),
+      () => undefined,
+    );
+
+    const job = await manager.startJob("studio-1", "generate_mesh", "stone arch");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(manager.getJob(job.id)?.status).toBe("failed");
+    expect(manager.getJob(job.id)?.error).toContain("wait_job_finished was not discovered");
   });
 });
 

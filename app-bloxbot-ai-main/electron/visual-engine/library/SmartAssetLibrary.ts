@@ -39,126 +39,8 @@ export interface LibraryAssetEntry {
   cachedAt?: number;
 }
 
-/**
- * Built-in CC0 catalog metadata from verified free sources (Poly Haven, ambientCG).
- * Lightweight metadata index without downloading heavy binary files up-front.
- */
-export const DEFAULT_LIBRARY_INDEX: readonly LibraryAssetEntry[] = [
-  {
-    id: "poly_stone_brick_wall_01",
-    name: "Medieval Stone Brick Wall",
-    category: "materials",
-    description: "Realistic weathered chiseled stone wall PBR material with normal, roughness, and AO maps.",
-    tags: ["stone", "brick", "wall", "castle", "medieval", "pbr"],
-    source: "poly_haven",
-    license: {
-      type: "CC0",
-      author: "Poly Haven (Rob Tuytel)",
-      sourceUrl: "https://polyhaven.com/a/stone_brick_wall_001",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "png",
-    fileSizeBytes: 2_450_000,
-    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  },
-  {
-    id: "poly_asphalt_cracked_01",
-    name: "Cracked Urban Road Asphalt",
-    category: "roads",
-    description: "Seamless asphalt roadway texture with authentic micro-cracks and aggregate surface texture.",
-    tags: ["asphalt", "road", "street", "urban", "cracked", "pbr"],
-    source: "poly_haven",
-    license: {
-      type: "CC0",
-      author: "Poly Haven",
-      sourceUrl: "https://polyhaven.com/a/asphalt_01",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "png",
-    fileSizeBytes: 3_100_000,
-    sha256: "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
-  },
-  {
-    id: "ambientcg_wood_flooring_01",
-    name: "Polished Oak Parquet Flooring",
-    category: "materials",
-    description: "Indoor architectural hardwood flooring with subtle reflectivity and authentic plank lines.",
-    tags: ["wood", "floor", "parquet", "oak", "interior", "pbr"],
-    source: "ambient_cg",
-    license: {
-      type: "CC0",
-      author: "ambientCG (Lennart Demes)",
-      sourceUrl: "https://ambientcg.com/view?id=WoodFloor041",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "png",
-    fileSizeBytes: 2_800_000,
-    sha256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
-  },
-  {
-    id: "ambientcg_concrete_curb_01",
-    name: "Modular Concrete Sidewalk Curb",
-    category: "roads",
-    description: "Modular 0.6 stud high curb segment with realistic weathered edge bevel.",
-    tags: ["curb", "sidewalk", "concrete", "street", "road"],
-    source: "ambient_cg",
-    license: {
-      type: "CC0",
-      author: "ambientCG",
-      sourceUrl: "https://ambientcg.com/view?id=PavingStones070",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "glb",
-    fileSizeBytes: 145_000,
-    sha256: "cca23b870f9b6b7a5a8f4c4a8bfb8f67e589ccf8e32c7b50f789326e7b1654a1",
-    dimensionsStuds: [2, 0.6, 12],
-    triangleCount: 48,
-  },
-  {
-    id: "poly_nature_mossy_boulder_01",
-    name: "Weathered Granite Forest Boulder",
-    category: "nature",
-    description: "Natural organic boulder with lichen and moss accents, ideal for natural terrain decoration.",
-    tags: ["rock", "boulder", "nature", "forest", "moss", "stone"],
-    source: "poly_haven",
-    license: {
-      type: "CC0",
-      author: "Poly Haven",
-      sourceUrl: "https://polyhaven.com/a/mossy_rock",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "glb",
-    fileSizeBytes: 890_000,
-    sha256: "bc962f924b17e4e11603d6d0287cfbc6382fc18df792b0c360b0e5033878b408",
-    dimensionsStuds: [6, 4.5, 5],
-    triangleCount: 1420,
-  },
-  {
-    id: "bloxbot_cast_iron_streetlight_01",
-    name: "Victorian Cast Iron Streetlamp",
-    category: "props",
-    description: "Detailed streetlamp with fluted column, decorative brackets, and PointLight mount.",
-    tags: ["streetlamp", "lamp", "light", "urban", "street", "prop"],
-    source: "bloxbot_builtin",
-    license: {
-      type: "CC0",
-      author: "BloxBot Builtin",
-      sourceUrl: "https://bloxbot.ai/assets",
-      commercialUseAllowed: true,
-      attributionRequired: false,
-    },
-    fileFormat: "glb",
-    fileSizeBytes: 420_000,
-    sha256: "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce",
-    dimensionsStuds: [3, 16, 3],
-    triangleCount: 2200,
-  },
-];
+/** No asset binaries with verified provenance and checksums are bundled. */
+export const DEFAULT_LIBRARY_INDEX: readonly LibraryAssetEntry[] = [];
 
 /**
  * Smart Local Asset Library.
@@ -175,13 +57,21 @@ export class SmartAssetLibrary {
   }
 
   addEntry(entry: LibraryAssetEntry): { added: boolean; duplicateId?: string } {
-    if (this.shaIndex.has(entry.sha256)) {
-      const existingId = this.shaIndex.get(entry.sha256);
+    if (!/^[\da-f]{64}$/i.test(entry.sha256)) {
+      throw new TypeError("Asset SHA-256 must be 64 hexadecimal characters.");
+    }
+    const checksum = entry.sha256.toLowerCase();
+    const existing = this.entries.get(entry.id);
+    if (existing && existing.sha256.toLowerCase() !== checksum) {
+      throw new Error(`Asset id '${entry.id}' is already registered with a different checksum.`);
+    }
+    if (this.shaIndex.has(checksum)) {
+      const existingId = this.shaIndex.get(checksum);
       return { added: false, duplicateId: existingId };
     }
 
     this.entries.set(entry.id, entry);
-    this.shaIndex.set(entry.sha256, entry.id);
+    this.shaIndex.set(checksum, entry.id);
     return { added: true };
   }
 
@@ -190,17 +80,14 @@ export class SmartAssetLibrary {
   }
 
   hasSha(sha256: string): boolean {
-    return this.shaIndex.has(sha256);
+    return this.shaIndex.has(sha256.toLowerCase());
   }
 
-  computeHash(content: string | Uint8Array): string {
-    let hash = 0;
-    const str = typeof content === "string" ? content : new TextDecoder().decode(content);
-    for (let i = 0; i < str.length; i++) {
-      hash = (hash << 5) - hash + str.charCodeAt(i);
-      hash |= 0;
-    }
-    return Math.abs(hash).toString(16).padStart(64, "0");
+  async computeHash(content: string | Uint8Array): Promise<string> {
+    const bytes =
+      typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
   /**

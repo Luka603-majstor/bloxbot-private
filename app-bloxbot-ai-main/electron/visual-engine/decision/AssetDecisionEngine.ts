@@ -81,16 +81,16 @@ const SEARCH_CATEGORY_BY_ASSET_TYPE: Partial<Record<VisualAssetType, AssetSearch
 };
 
 /** Tool that generates this asset type directly, when Studio's MCP exposes one. */
-const AI_GENERATION_TOOL_BY_ASSET_TYPE: Record<string, readonly string[]> = {
+const AI_GENERATION_TOOL_BY_ASSET_TYPE: Partial<Record<VisualAssetType, readonly string[]>> = {
   complete_scene: ["generate_scene"],
   building: ["generate_scene", "generate_mesh"],
   individual_3d_asset: ["generate_mesh", "generate_procedural_model"],
   modular_component: ["generate_mesh", "generate_procedural_model"],
-  character: ["generate_mesh", "generate_character"],
+  character: ["generate_avatar"],
   surface_material: ["generate_material"],
   texture: ["generate_texture"],
-  visual_effect: ["generate_texture"],
-  animation: ["generate_animation", "generate_character"],
+  visual_effect: [],
+  animation: [],
   audio: [],
 };
 
@@ -107,6 +107,7 @@ const PROVENANCE: Record<AssetDecisionStrategy, AssetProvenance> = {
   strategy_b_ai_generation: "roblox_ai_generation",
   strategy_c_blender: "blender_bridge",
   strategy_d_modular: "modular_kit",
+  strategy_unavailable: "unavailable",
 };
 
 /** Objects whose visual quality depends on being a real model, not a Part. */
@@ -161,13 +162,27 @@ export class AssetDecisionEngine {
     const candidates = this.evaluateCandidates(request, context);
     const chosen = candidates[0];
     const search = this.buildSearchQuery(request);
+    if (!chosen?.reachable) {
+      return {
+        strategy: "strategy_unavailable",
+        recommendedTool: "unavailable",
+        reason:
+          "No verified asset source or compatible generation capability is available. Do not construct this visual asset from primitive Parts; search for an approved source or ask the user how to proceed.",
+        provenance: "unavailable",
+        requiresSafetyInspection: false,
+        candidates,
+        validationRequirements: ["studio_target_verified"],
+      };
+    }
 
     return {
       strategy: chosen.strategy,
       recommendedTool: chosen.tool,
       reason: chosen.rationale,
       provenance: chosen.provenance,
-      fallbackStrategy: candidates.find((candidate) => candidate.reachable)?.strategy,
+      fallbackStrategy: candidates
+        .slice(1)
+        .find((candidate) => candidate.reachable)?.strategy,
       requiresSafetyInspection: chosen.strategy === "strategy_a_search",
       searchQuery: chosen.strategy === "strategy_a_search" ? search : undefined,
       candidates,
@@ -188,9 +203,7 @@ export class AssetDecisionEngine {
     context: DecisionEngineContext,
   ): boolean {
     if (isPrimitivePartAppropriate(request)) return false;
-    return !this.evaluateCandidates(request, context).some(
-      (candidate) => candidate.reachable && candidate.strategy !== "strategy_d_modular",
-    );
+    return !this.evaluateCandidates(request, context).some((candidate) => candidate.reachable);
   }
 
   /** Builds the Creator Store query a search strategy would issue. */
@@ -226,7 +239,9 @@ export class AssetDecisionEngine {
         ...request,
         strategy: outcome.strategy,
         strategyReason: outcome.reason,
-        selectedToolOrSource: outcome.recommendedTool,
+        ...(outcome.recommendedTool === "unavailable"
+          ? { selectedToolOrSource: undefined }
+          : { selectedToolOrSource: outcome.recommendedTool }),
         referenceImages: request.referenceImages,
       };
     });
@@ -242,6 +257,7 @@ export class AssetDecisionEngine {
       strategy_b_ai_generation: 0,
       strategy_c_blender: 0,
       strategy_d_modular: 0,
+      strategy_unavailable: 0,
     };
     let primitivePartOnlyRequests = 0;
 
@@ -261,7 +277,9 @@ export class AssetDecisionEngine {
         .filter((request) => !request.selectedToolOrSource)
         .map((request) => request.name),
       visualStrategyApplied: requests.some(
-        (request) => request.strategy !== "strategy_d_modular",
+        (request) =>
+          request.strategy !== "strategy_d_modular" &&
+          request.strategy !== "strategy_unavailable",
       ),
     };
   }
@@ -279,7 +297,16 @@ export class AssetDecisionEngine {
       case "strategy_c_blender":
         return this.scoreBlender(request, context);
       case "strategy_d_modular":
-        return this.scoreModular(request);
+        return this.scoreModular(request, context);
+      case "strategy_unavailable":
+        return {
+          strategy,
+          tool: "unavailable",
+          provenance: PROVENANCE[strategy],
+          score: 0,
+          reachable: false,
+          rationale: "No verified strategy is available.",
+        };
     }
   }
 
@@ -346,7 +373,7 @@ export class AssetDecisionEngine {
 
     return {
       strategy: "strategy_b_ai_generation",
-      tool: usable ?? tools[0],
+      tool: usable ?? tools[0] ?? "unavailable",
       provenance: PROVENANCE.strategy_b_ai_generation,
       score: usable ? score : 0,
       reachable: usable !== undefined,
@@ -384,20 +411,24 @@ export class AssetDecisionEngine {
     };
   }
 
-  private scoreModular(request: DecisionRequest): StrategyCandidate {
+  private scoreModular(
+    request: DecisionRequest,
+    context: DecisionEngineContext,
+  ): StrategyCandidate {
     const primitive = isPrimitivePartAppropriate(request);
+    const tool = context.registry.isToolUsable("execute_luau") ? "execute_luau" : "unavailable";
+    const reachable = primitive && tool !== "unavailable";
     return {
       strategy: "strategy_d_modular",
-      tool: "modular_assembler",
+      tool,
       provenance: PROVENANCE.strategy_d_modular,
-      // Modular kits are always reachable. For technical structure they win
-      // outright; for visual objects they stay below every other tier's base so
-      // they only win when nothing better is available.
-      score: primitive ? 95 : 25,
-      reachable: true,
-      rationale: primitive
-        ? "A primitive Part is the correct representation for technical structure such as collision, bounds or a spawn point."
-        : "Assembling from modular kit pieces; primitive Parts are limited to bounds, collision and structural anchors rather than serving as the visual finish.",
+      score: primitive ? 95 : 0,
+      reachable,
+      rationale: !reachable && primitive
+        ? "No Studio MCP generation or Luau execution tool is available for this request; do not treat a modular strategy as executable."
+        : primitive
+          ? "Studio's advertised execute_luau tool can create this simple technical Part or anchor."
+          : "No verified modular kit is available. Luau execution alone does not make primitive Parts an appropriate substitute for this visual asset.",
     };
   }
 

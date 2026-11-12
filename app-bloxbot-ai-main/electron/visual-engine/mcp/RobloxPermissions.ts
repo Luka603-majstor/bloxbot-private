@@ -23,7 +23,7 @@ const SENSITIVE_KEY_PATTERN = /api[_-]?key|token|secret|password|auth|authorizat
 
 /** API key and token patterns for redacting values. */
 const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
-  /([a-zA-Z0-9_\-]{20,})/g, // long tokens
+  /\b(?=[a-zA-Z0-9_-]{20,}\b)(?=[a-zA-Z0-9_-]*[a-zA-Z])(?=[a-zA-Z0-9_-]*\d)[a-zA-Z0-9_-]+\b/g,
   /(Bearer\s+)[^\s]+/gi,
   /(Basic\s+)[^\s]+/gi,
 ];
@@ -49,30 +49,52 @@ export function checkToolPermission(
   toolName: string,
   args: Record<string, unknown>,
 ): PermissionCheckResult {
-  if (toolName === "open_cloud_invoke") {
-    const action = String(args.action ?? args.endpoint ?? args.method ?? "").toLowerCase();
-    const isDestructive =
-      DESTRUCTIVE_OPEN_CLOUD_ACTIONS.has(action) ||
-      action.includes("publish") ||
-      action.includes("delete");
+  const toolNameLower = toolName.toLowerCase();
+  const actionValues = [args.action, args.operation, args.endpoint].filter(
+    (value): value is string => typeof value === "string",
+  );
+  const action = actionValues.join(" ").toLowerCase();
+  const actionTokens = action.split(/[^a-z0-9]+/).filter(Boolean);
 
-    if (isDestructive) {
-      return {
-        allowed: false,
-        requiresExplicitApproval: true,
-        reason:
-          "Open Cloud publishing or persistent asset modifications require explicit user authorization. BloxBot will not perform destructive Open Cloud actions automatically.",
-      };
-    }
-  }
-
-  if (toolName === "upload_image" && args.persistent === true) {
+  if (
+    toolNameLower.includes("upload") ||
+    actionValues.some((value) => /upload/i.test(value))
+  ) {
     return {
       allowed: false,
       requiresExplicitApproval: true,
       reason:
-        "Persistent asset upload requires explicit confirmation before uploading assets to Roblox.",
+        "Uploads require explicit user approval. BloxBot has no approval flow for this action and will not upload automatically.",
     };
+  }
+
+  if (/(publish|delete|destroy|archive|overwrite)/i.test(`${toolNameLower} ${action}`)) {
+    return {
+      allowed: false,
+      requiresExplicitApproval: true,
+      reason:
+        "Publishing and destructive changes require explicit user approval. BloxBot has no approval flow for this action and will not run it automatically.",
+    };
+  }
+
+  if (toolNameLower.includes("cloud")) {
+    const method = String(args.method ?? args.http_method ?? "").trim().toUpperCase();
+    const isDestructive =
+      actionValues.some((value) => DESTRUCTIVE_OPEN_CLOUD_ACTIONS.has(value.toLowerCase())) ||
+      ["POST", "PUT", "PATCH", "DELETE"].includes(method);
+    const explicitlyReadOnly =
+      method === "GET" ||
+      method === "HEAD" ||
+      actionTokens.some((token) => ["get", "list", "read", "query", "inspect"].includes(token));
+
+    if (isDestructive || !explicitlyReadOnly) {
+      return {
+        allowed: false,
+        requiresExplicitApproval: true,
+        reason:
+          "Open Cloud writes and ambiguous operations require explicit user authorization. BloxBot only allows clearly read-only operations and never enables Full Access automatically.",
+      };
+    }
   }
 
   return { allowed: true, requiresExplicitApproval: false };

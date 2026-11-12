@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from asset_manager.api import app
 from asset_manager.models import TaskCreate
-from asset_manager.pipelines import PipelineExecutor
+from asset_manager.pipelines import PipelineExecutor, find_blender
 
 
 class AssetManagerApiTests(unittest.TestCase):
@@ -65,6 +65,22 @@ class AssetManagerApiTests(unittest.TestCase):
                 "/api/v1/agents/audio-ai/tasks",
                 headers=self.headers,
                 json={"name": "Bad", "input": {"provider": "openai"}},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/agents/audio-ai/tasks",
+                headers=self.headers,
+                json={"name": "Bad template", "input": {"template": "arbitrary"}},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/agents/3d-ai/tasks",
+                headers=self.headers,
+                json={"name": "Bad Blender profile", "input": {"profile": "run_python"}},
             ).status_code,
             422,
         )
@@ -304,9 +320,9 @@ class AssetManagerApiTests(unittest.TestCase):
             result["result"]["asset"]["id"],
         )
 
-    def test_all_ten_specialists_execute_bounded_tasks(self) -> None:
+    def test_all_twelve_specialists_execute_bounded_tasks(self) -> None:
         agents = self.client.get("/api/v1/agents", headers=self.headers).json()
-        self.assertEqual(len(agents), 10)
+        self.assertEqual(len(agents), 12)
         for agent in agents:
             response = self.client.post(
                 f"/api/v1/agents/{agent['id']}/tasks",
@@ -316,8 +332,58 @@ class AssetManagerApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             task_id = response.json()["id"]
             task = self.wait_for_task(task_id)
-            self.assertEqual(task["status"], "completed", (agent["id"], task["error"]))
+            if agent["id"] == "3d-ai" and find_blender() is None:
+                self.assertEqual(task["status"], "failed", (agent["id"], task["error"]))
+                self.assertIn("requires Blender", task["error"])
+            else:
+                self.assertEqual(task["status"], "completed", (agent["id"], task["error"]))
             self.assertEqual(task["agent_id"], agent["id"])
+            if agent["id"] in {"animation-ai", "vfx-ai", "ui-ai"}:
+                asset_id = task["result"]["asset"]["id"]
+                asset_response = self.client.get(
+                    f"/api/v1/assets/{asset_id}/content",
+                    headers=self.headers,
+                )
+                self.assertEqual(asset_response.status_code, 200, agent["id"])
+                source = asset_response.content.decode("utf-8")
+                if agent["id"] == "animation-ai":
+                    self.assertIn("humanoid.RigType", source)
+                    self.assertIn("AnimationId == \"\"", source)
+                    self.assertIn("AnimationController", source)
+                elif agent["id"] == "vfx-ai":
+                    self.assertIn("Debris:AddItem", source)
+                    self.assertIn("ParticleEmitter", source)
+                    self.assertIn("MAX_ACTIVE_EMITTERS", source)
+                    self.assertIn("emitter.Destroying:Once", source)
+                    self.assertIn("function VFXLibrary.highlight", source)
+                else:
+                    self.assertIn("UDim2.fromScale", source)
+                    self.assertIn("ViewportSize", source)
+                    self.assertIn("UITextSizeConstraint", source)
+                    self.assertIn("refusing to replace it", source)
+                    self.assertIn("UIListLayout", source)
+                    self.assertIn("UIGridLayout", source)
+
+    def test_audio_specialist_can_create_a_reusable_sound_module(self) -> None:
+        response = self.client.post(
+            "/api/v1/agents/audio-ai/tasks",
+            headers=self.headers,
+            json={"name": "Scene audio service", "input": {"template": "audio"}},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        task = self.wait_for_task(response.json()["id"])
+        self.assertEqual(task["status"], "completed", task["error"])
+        self.assertEqual(task["kind"], "luau.module")
+        source = self.client.get(
+            f"/api/v1/assets/{task['result']['asset']['id']}/content",
+            headers=self.headers,
+        ).content.decode("utf-8")
+        self.assertIn("verifiedSoundId", source)
+        self.assertIn("SoundGroup", source)
+        self.assertIn("RollOffMaxDistance", source)
+        self.assertIn("TweenService:Create", source)
+        self.assertIn("tween.Completed:Once", source)
+        self.assertIn("function AudioService.waitUntilLoaded", source)
 
     def test_city_orchestration_runs_specialists_qa_and_profiling(self) -> None:
         response = self.client.post(

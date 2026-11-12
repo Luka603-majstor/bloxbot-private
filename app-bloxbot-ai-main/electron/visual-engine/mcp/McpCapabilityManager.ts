@@ -1,4 +1,4 @@
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type {
   AssetManagerStatus,
   AssetManagerSystem,
@@ -12,7 +12,6 @@ import type { StudioToolCallRecord } from "../../services/StudioMcpBroker";
 import { RobloxStudioDiscovery } from "./RobloxStudioDiscovery";
 import { RobloxCapabilityRegistry } from "./RobloxToolRegistry";
 import { RobloxStudioSessionManager } from "./RobloxStudioSessionManager";
-import { RobloxToolExecutor } from "./RobloxToolExecutor";
 import { categorizeToolName } from "./RobloxToolSchemas";
 import { ServiceContext } from "./RobloxToolFallbacks";
 
@@ -22,7 +21,8 @@ export interface McpCapabilityManagerDeps {
     name: string,
     args: Record<string, unknown>,
     options?: { signal?: AbortSignal },
-  ): Promise<any>;
+  ): Promise<CallToolResult>;
+  serverGeneration?(): number;
   toolActivity(): Promise<readonly StudioToolCallRecord[]>;
   mcpStatus(): Promise<StudioMcpStatus>;
   assetManagerStatus(): Promise<AssetManagerStatus>;
@@ -37,28 +37,23 @@ export class McpCapabilityManager {
   readonly discovery: RobloxStudioDiscovery;
   readonly registry: RobloxCapabilityRegistry;
   readonly sessionManager: RobloxStudioSessionManager;
-  readonly executor: RobloxToolExecutor;
 
   constructor(private readonly deps: McpCapabilityManagerDeps) {
     this.discovery = new RobloxStudioDiscovery({
       listTools: deps.listTools,
+      serverGeneration: deps.serverGeneration,
     });
     this.registry = new RobloxCapabilityRegistry("roblox-studio");
     this.sessionManager = new RobloxStudioSessionManager(deps.callTool);
-    this.executor = new RobloxToolExecutor({
-      serverIdentity: "roblox-studio",
-      listTools: deps.listTools,
-      callUpstream: deps.callTool,
-    });
   }
 
-  async buildReport(): Promise<VisualEngineReport> {
+  async buildReport(forceRefresh = false): Promise<VisualEngineReport> {
     const now = this.deps.now ? this.deps.now() : Date.now();
 
     const [connection, discoveryResult, targetDiscovery, activity, assetStatus, assetSystem] =
       await Promise.all([
         this.deps.mcpStatus().catch((): StudioMcpStatus => ({ state: "unavailable" })),
-        this.discovery.discoverTools(),
+        this.discovery.discoverTools(forceRefresh),
         this.sessionManager.refreshStudioTargets().then(
           (res) => ({ ok: true as const, targets: res.targets }),
           (err) => ({
@@ -85,20 +80,20 @@ export class McpCapabilityManager {
 
     if (discoveryResult.ok) {
       this.registry.registerAdvertisedTools(discoveryResult.tools, activity, serviceContext);
-    }
-    this.registry.registerCatalogFallbacks(connection.state, serviceContext);
-
-    // Sync executor cache
-    if (discoveryResult.ok) {
-      this.executor.replaceCapabilities(discoveryResult.tools);
     } else {
-      this.executor.invalidate();
+      this.registry.clear();
     }
+    this.registry.registerCatalogFallbacks(
+      discoveryResult.ok || connection.state === "not_installed"
+        ? connection.state
+        : "unavailable",
+      serviceContext,
+    );
 
     const capabilities = this.registry.getAllCapabilities();
     const categories = this.registry.getCategorySummaries();
 
-    // Compute generation jobs
+    // Report generation tool-call activity; asynchronous job handles are not polled here.
     const cutoff = now - JOB_RETENTION_MS;
     const generationJobs: VisualGenerationJob[] = activity
       .filter((record) => {

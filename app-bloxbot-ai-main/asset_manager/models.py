@@ -18,6 +18,7 @@ TASK_KINDS = {
     "performance.report",
     "text.generate",
     "blender.mesh",
+    "blender.asset",
     "comfy.generate",
     "triposr.image_to_3d",
     "material_maker.export",
@@ -111,6 +112,17 @@ def validate_task_parameters(kind: str, params: dict[str, Any]) -> None:
         "performance.report": set(),
         "text.generate": {"prompt"},
         "blender.mesh": {"shape", "size", "format"},
+        "blender.asset": {
+            "profile",
+            "style",
+            "width",
+            "height",
+            "depth",
+            "floors",
+            "format",
+            "seed",
+            "features",
+        },
         "comfy.generate": {"workflow"},
         "triposr.image_to_3d": {"asset_id"},
         "material_maker.export": {"asset_id"},
@@ -167,6 +179,84 @@ def validate_task_parameters(kind: str, params: dict[str, Any]) -> None:
             raise ValueError("shape must be cube, sphere, cylinder, electric_bike, or scooter.")
         if params.get("format", "glb") not in {"glb", "fbx", "both"}:
             raise ValueError("format must be glb, fbx, or both.")
+    if kind == "blender.asset":
+        profiles = {
+            "modern_house",
+            "european_house",
+            "apartment_block",
+            "villa",
+            "suburban_house",
+            "shopping_center",
+            "restaurant",
+            "cafe",
+            "supermarket",
+            "hotel",
+            "gas_station",
+            "office",
+            "factory",
+            "warehouse",
+            "workshop",
+            "parking_structure",
+            "industrial_storage",
+            "street_lamp",
+            "bench",
+            "sign",
+            "crate",
+            "tree",
+        }
+        styles = {"modern", "european", "traditional", "industrial", "urban", "rustic"}
+        features_allowed = {
+            "balconies",
+            "chimney",
+            "awnings",
+            "signage",
+            "loading_dock",
+            "garage_doors",
+            "canopy",
+            "roof_tiles",
+            "gutters",
+            "air_conditioning",
+            "solar_panels",
+            "entrance_steps",
+            "parking_bays",
+        }
+        profile = params.get("profile", "modern_house")
+        if not isinstance(profile, str) or profile not in profiles:
+            raise ValueError("Unsupported Blender asset profile.")
+        style = params.get("style", "modern")
+        if not isinstance(style, str) or style not in styles:
+            raise ValueError("Unsupported Blender asset style.")
+        export_format = params.get("format", "glb")
+        if not isinstance(export_format, str) or export_format not in {"glb", "fbx", "both"}:
+            raise ValueError("format must be glb, fbx, or both.")
+        for key, default, minimum, maximum in (
+            ("width", 18, 4, 64),
+            ("height", 12, 4, 80),
+            ("depth", 14, 4, 64),
+        ):
+            number(key, default, minimum, maximum)
+        default_floors = {
+            "apartment_block": 5,
+            "hotel": 6,
+            "office": 6,
+            "parking_structure": 4,
+        }.get(profile, 3)
+        floors = params.get("floors", default_floors)
+        if isinstance(floors, bool) or not isinstance(floors, int) or not 1 <= floors <= 12:
+            raise ValueError("floors must be an integer between 1 and 12.")
+        if "height" in params and params["height"] < floors * 2.5:
+            raise ValueError("height must allow at least 2.5 units per floor.")
+        seed = params.get("seed", 7)
+        if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**31 - 1:
+            raise ValueError("seed must be an integer between 0 and 2147483647.")
+        features = params.get("features", [])
+        if (
+            not isinstance(features, list)
+            or len(features) > len(features_allowed)
+            or any(not isinstance(feature, str) or feature not in features_allowed for feature in features)
+            or len(set(features)) != len(features)
+        ):
+            raise ValueError("features must be a unique array of supported Blender asset details.")
     if kind == "comfy.generate":
         workflow = params.get("workflow")
         if not isinstance(workflow, dict) or len(workflow) > 200:
@@ -185,7 +275,15 @@ def validate_task_parameters(kind: str, params: dict[str, Any]) -> None:
         if params.get("start", 0) >= params.get("end", 10):
             raise ValueError("start must be less than end.")
     if kind == "luau.module":
-        if params.get("template", "empty") not in {"empty", "npc", "gameplay", "animation"}:
+        if params.get("template", "empty") not in {
+            "empty",
+            "npc",
+            "gameplay",
+            "animation",
+            "vfx",
+            "audio",
+            "ui",
+        }:
             raise ValueError("Unknown Luau module template.")
     if kind == "orchestration.city" and params.get("grid", 3) > 4:
         raise ValueError("City orchestration is limited to a 4x4 grid.")

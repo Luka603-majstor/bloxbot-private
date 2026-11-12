@@ -2,7 +2,9 @@ import { win32 } from "node:path";
 
 import { STUDIO_MCP_SERVER_NAME } from "../src/lib/studioMcp";
 import { ADAPTIVE_AGENTS } from "../src/lib/adaptiveAgents";
-import { DEFAULT_SYSTEM_PROMPT } from "../src/lib/systemPrompt";
+import {
+  withVisualDevelopmentInstructions,
+} from "../src/lib/systemPrompt";
 
 export interface StudioMcpWindowsEnvironment {
   localAppData?: string;
@@ -87,7 +89,7 @@ export function createOpenCodeConfig(broker: { url: string }, systemPrompt?: str
       studio: {
         mode: "primary",
         description: "Roblox Studio development assistant",
-        system: systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+        system: withVisualDevelopmentInstructions(systemPrompt),
       },
       ...specialistAgents,
     },
@@ -97,6 +99,6 @@ export function createOpenCodeConfig(broker: { url: string }, systemPrompt?: str
 /** The config with its system prompt swapped, for a change while OpenCode is running. */
 export function withSystemPrompt(contents: string, systemPrompt: string | null): string {
   const config = JSON.parse(contents);
-  config.agents.studio.system = systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+  config.agents.studio.system = withVisualDevelopmentInstructions(systemPrompt);
   return JSON.stringify(config, null, 2);
 }

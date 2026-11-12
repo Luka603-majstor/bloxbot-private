@@ -1,22 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { mcpData, mcpError } from "../../studioQueries";
+import { compileToolInputSchema } from "../mcp/RobloxToolSchemas";
+import type { AssetGenerationJob } from "../planner/VisualPlanTypes";
 
-export type GenerationJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type GenerationJobStatus = AssetGenerationJob["status"];
 
-export interface ManagedGenerationJob {
-  id: string; // Job ID (either tool-assigned or BloxBot-tracked)
-  studioId: string;
-  toolName: string;
-  parameters: Record<string, unknown>;
-  promptSignature: string; // Used for deduplication
-  status: GenerationJobStatus;
-  startedAt: number;
-  finishedAt: number | null;
-  resultPayload: unknown | null;
-  error: string | null;
-  statusMessage?: string;
-}
+export type ManagedGenerationJob = AssetGenerationJob;
 
 export class GenerationJobManager {
   private readonly jobs = new Map<string, ManagedGenerationJob>();
@@ -28,6 +18,7 @@ export class GenerationJobManager {
       args: Record<string, unknown>,
       options?: { signal?: AbortSignal },
     ) => Promise<CallToolResult>,
+    private readonly getAdvertisedTool: (name: string) => Tool | undefined,
   ) {}
 
   /**
@@ -121,6 +112,7 @@ export class GenerationJobManager {
           : undefined;
 
       if (typeof serverJobId === "string" && serverJobId.trim()) {
+        job.externalJobId = serverJobId.trim();
         job.statusMessage = `Waiting for Studio job '${serverJobId}' to finish...`;
         await this.pollWaitJobFinished(job, serverJobId.trim(), options);
       } else {
@@ -148,6 +140,47 @@ export class GenerationJobManager {
     serverJobId: string,
     options?: { signal?: AbortSignal },
   ): Promise<void> {
+    const waitTool = this.getAdvertisedTool("wait_job_finished");
+    const inputSchema = waitTool?.inputSchema;
+    if (!inputSchema) {
+      this.failJob(
+        job,
+        "Studio returned an asynchronous job ID, but wait_job_finished was not discovered.",
+      );
+      return;
+    }
+
+    let compiledSchema;
+    try {
+      compiledSchema = compileToolInputSchema(inputSchema);
+    } catch (cause) {
+      this.failJob(
+        job,
+        `The discovered wait_job_finished schema is invalid: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      return;
+    }
+
+    const properties = schemaProperties(inputSchema);
+    const jobIdField = ["job_id", "jobId", "id"].find((key) => key in properties);
+    if (!jobIdField) {
+      this.failJob(
+        job,
+        "The discovered wait_job_finished schema has no recognized job-ID field; refusing to guess its arguments.",
+      );
+      return;
+    }
+    const waitArgs: Record<string, unknown> = { [jobIdField]: serverJobId };
+    if ("studio_id" in properties) waitArgs.studio_id = job.studioId;
+    const validation = compiledSchema.validate(waitArgs);
+    if (!validation.valid) {
+      this.failJob(
+        job,
+        `Cannot call wait_job_finished with the discovered schema: ${validation.errorMessage ?? "arguments do not match."}`,
+      );
+      return;
+    }
+
     const maxAttempts = 60; // 60 * 2s = 2 minutes timeout
     let attempt = 0;
 
@@ -163,10 +196,7 @@ export class GenerationJobManager {
       try {
         const waitResult = await this.callUpstream(
           "wait_job_finished",
-          {
-            studio_id: job.studioId,
-            job_id: serverJobId,
-          },
+          waitArgs,
           options,
         );
 
@@ -181,11 +211,16 @@ export class GenerationJobManager {
         }
 
         const waitData = mcpData(waitResult);
-        const isDone =
+        const status =
           waitData !== null && typeof waitData === "object"
-            ? (waitData as Record<string, unknown>).finished === true ||
-              (waitData as Record<string, unknown>).status === "completed"
-            : true;
+            ? waitData as Record<string, unknown>
+            : null;
+        if (status?.failed === true || status?.status === "failed") {
+          this.failJob(job, "Studio reported that the generation job failed.");
+          job.resultPayload = waitData;
+          return;
+        }
+        const isDone = status?.finished === true || status?.status === "completed";
 
         if (isDone) {
           job.status = "completed";
@@ -193,6 +228,20 @@ export class GenerationJobManager {
           job.finishedAt = Date.now();
           job.statusMessage = "Generation job completed.";
           this.inFlightSignatures.delete(job.promptSignature);
+          return;
+        }
+        if (
+          !status ||
+          (status.finished !== false &&
+            status.status !== "running" &&
+            status.status !== "queued" &&
+            status.status !== "pending")
+        ) {
+          this.failJob(
+            job,
+            "wait_job_finished returned no recognized running or completed status; refusing to report success.",
+          );
+          job.resultPayload = waitData;
           return;
         }
 
@@ -215,6 +264,25 @@ export class GenerationJobManager {
     job.status = "failed";
     job.error = "Generation job timed out.";
     job.finishedAt = Date.now();
+    job.statusMessage = job.error;
     this.inFlightSignatures.delete(job.promptSignature);
   }
+
+  private failJob(job: ManagedGenerationJob, message: string): void {
+    job.status = "failed";
+    job.error = message;
+    job.finishedAt = Date.now();
+    job.statusMessage = message;
+    this.inFlightSignatures.delete(job.promptSignature);
+  }
+}
+
+function schemaProperties(inputSchema: unknown): Record<string, unknown> {
+  if (inputSchema === null || typeof inputSchema !== "object" || Array.isArray(inputSchema)) {
+    return {};
+  }
+  const properties = (inputSchema as Record<string, unknown>).properties;
+  return properties !== null && typeof properties === "object" && !Array.isArray(properties)
+    ? properties as Record<string, unknown>
+    : {};
 }

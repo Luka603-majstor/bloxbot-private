@@ -37,7 +37,7 @@ export type VisualToolSchemaState = typeof VisualToolSchemaStateSchema.Type;
 
 export const VisualToolCapabilitySchema = Schema.Struct({
   name: Schema.String,
-  /** The server-provided description, empty for catalog entries Studio didn't advertise. */
+  /** The live description when discovered; a catalog description otherwise. */
   description: Schema.String,
   /** MCP server identity that advertised this tool. */
   serverIdentity: Schema.String,

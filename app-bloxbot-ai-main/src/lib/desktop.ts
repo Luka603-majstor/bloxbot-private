@@ -293,6 +293,21 @@ export const desktop: DesktopApi = {
   getAssetHistory: (assetId) =>
     window.bloxbot?.getAssetHistory(assetId) ??
     Promise.reject(new Error("Asset Manager requires the BloxBot desktop app.")),
+  getManagedAssetPreview: (assetId) =>
+    window.bloxbot?.getManagedAssetPreview(assetId) ??
+    Promise.reject(new Error("Asset Manager requires the BloxBot desktop app.")),
+  getManagedAssetModel: (assetId) =>
+    window.bloxbot?.getManagedAssetModel(assetId) ??
+    Promise.reject(new Error("Asset Manager requires the BloxBot desktop app.")),
+  getLiveBlenderMcpStatus: () =>
+    window.bloxbot?.getLiveBlenderMcpStatus() ??
+    Promise.reject(new Error("Live Blender MCP requires the BloxBot desktop app.")),
+  connectLiveBlenderMcp: () =>
+    window.bloxbot?.connectLiveBlenderMcp() ??
+    Promise.reject(new Error("Live Blender MCP requires the BloxBot desktop app.")),
+  disconnectLiveBlenderMcp: () =>
+    window.bloxbot?.disconnectLiveBlenderMcp() ??
+    Promise.reject(new Error("Live Blender MCP requires the BloxBot desktop app.")),
   importManagedAsset: () =>
     window.bloxbot?.importManagedAsset() ??
     Promise.reject(new Error("Asset Manager requires the BloxBot desktop app.")),

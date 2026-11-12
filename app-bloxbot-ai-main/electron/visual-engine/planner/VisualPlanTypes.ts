@@ -20,7 +20,8 @@ export type AssetDecisionStrategy =
   | "strategy_a_search"
   | "strategy_b_ai_generation"
   | "strategy_c_blender"
-  | "strategy_d_modular";
+  | "strategy_d_modular"
+  | "strategy_unavailable";
 
 export interface BoundingBox3D {
   min: [number, number, number];
@@ -198,7 +199,7 @@ export type AssetSearchCategory =
  */
 export interface AssetSearchQuery {
   keyword: string;
-  assetType: AssetSearchCategory;
+  assetType?: AssetSearchCategory;
   freeOnly: boolean;
   /** Relevance keywords sent alongside the main term. */
   keywords: string[];
@@ -214,7 +215,23 @@ export type AssetProvenance =
   | "local_library"
   | "roblox_ai_generation"
   | "blender_bridge"
-  | "modular_kit";
+  | "modular_kit"
+  | "unavailable";
+
+export interface AssetGenerationJob {
+  id: string;
+  studioId: string;
+  toolName: string;
+  parameters: Record<string, unknown>;
+  promptSignature: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  startedAt: number;
+  finishedAt: number | null;
+  externalJobId?: string | null;
+  resultPayload: unknown | null;
+  error: string | null;
+  statusMessage?: string;
+}
 
 /**
  * A goal that has to be met when a chosen strategy runs. The planner states
@@ -270,6 +287,7 @@ export interface VisualScenePlan {
   id: string;
   title: string;
   description: string;
+  primaryAssetType: VisualAssetType;
   realismLevel: RealismLevel;
   dimensions: BoundingBox3D;
   /** The split decision for this scene, so callers never re-derive it. */

@@ -12,6 +12,7 @@ import {
   AppConfigPatchSchema,
   AppConfigSchema,
   DEFAULT_APP_CONFIG,
+  LiveBlenderMcpStatusSchema,
   type OpenCodeStartupProgress,
   SystemNotificationSchema,
 } from "../src/types/desktop";
@@ -41,10 +42,12 @@ import { channels } from "./channels";
 import { makeOpenCodeLayer, OpenCode } from "./services/OpenCode";
 import { createSystemNotifier, notificationSettingsUrl } from "./systemNotifications";
 import { makeStudioMcpBrokerLayer, StudioMcpBroker } from "./services/StudioMcpBroker";
+import { BlenderMcpBridge } from "./services/BlenderMcpBridge";
 import { collectAdaptiveSystemReport } from "./adaptiveSystem";
 import { AssetManagerService } from "./services/AssetManager";
+import { managedGlbPreviewError } from "./services/assetPreviewValidation";
 import { runRobloxRuntimeTest } from "./studioIntegrationTest";
-import { collectVisualEngineReport } from "./visualEngine";
+import { createVisualEngineReportCollector } from "./visualEngine";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
 const defaultConfig: AppConfig = DEFAULT_APP_CONFIG;
@@ -107,22 +110,46 @@ class DesktopMainError extends Data.TaggedError("DesktopMainError")<{
   cause?: unknown;
 }> {}
 
-const studioMcpBrokerLayer = makeStudioMcpBrokerLayer({
-  workspace: join(app.getPath("home"), "BloxBot"),
-  localAppData: process.env.LOCALAPPDATA,
-  comSpec: process.env.ComSpec,
-  systemRoot: process.env.SystemRoot,
-  // Reported once per launch, after the startup retries, and not when Studio isn't installed.
-  onStartFailure: (error) => reportMainError("studio_mcp_broker_start", error),
-}).pipe(Layer.tapErrorCause(reportLayerFailure("studio_mcp_broker_start")));
-
-const openCodeBinaryDirectory = join(app.getPath("userData"), "opencode");
 const assetManager = new AssetManagerService({
   projectRoot: join(currentDirectory, "..", ".."),
   resourcesPath: process.resourcesPath,
   isPackaged: app.isPackaged,
   userDataDirectory: app.getPath("userData"),
 });
+const liveBlenderMcp = new BlenderMcpBridge();
+const studioMcpBrokerLayer = makeStudioMcpBrokerLayer({
+  workspace: join(app.getPath("home"), "BloxBot"),
+  localAppData: process.env.LOCALAPPDATA,
+  comSpec: process.env.ComSpec,
+  systemRoot: process.env.SystemRoot,
+  localBlenderAssetTasks: {
+    submit: async (request) => {
+      const status = await assetManager.start();
+      if (status.state !== "running") {
+        throw new Error(`Local Asset Manager did not start: ${status.message}`);
+      }
+      const { name, ...parameters } = request;
+      return assetManager.createTask({ kind: "blender.asset", name, parameters });
+    },
+    get: async (taskId) => {
+      const status = await assetManager.start();
+      if (status.state !== "running") {
+        throw new Error(`Local Asset Manager did not start: ${status.message}`);
+      }
+      const task = await assetManager.getTask(taskId);
+      if (task.kind !== "blender.asset") {
+        throw new Error("The requested task is not a Blender asset task.");
+      }
+      return task;
+    },
+  },
+  liveBlenderMcp,
+  // Reported once per launch, after the startup retries, and not when Studio isn't installed.
+  onStartFailure: (error) => reportMainError("studio_mcp_broker_start", error),
+}).pipe(Layer.tapErrorCause(reportLayerFailure("studio_mcp_broker_start")));
+
+const openCodeBinaryDirectory = join(app.getPath("userData"), "opencode");
+let visualEngineReportCollector: ReturnType<typeof createVisualEngineReportCollector> | null = null;
 
 const openCodeRuntime = ManagedRuntime.make(
   makeOpenCodeLayer({
@@ -283,6 +310,45 @@ const registerIpcHandlers = Effect.sync(() => {
       (id) => assetManager.getAssetHistory(id),
     ),
   );
+  ipcMain.handle(channels.getManagedAssetPreview, async (_event, assetId: unknown) => {
+    const id = await Schema.decodeUnknownPromise(
+      Schema.String.pipe(Schema.pattern(/^[a-f0-9]{32}$/)),
+    )(assetId);
+    const content = await assetManager.readAssetContent(id);
+    const bytes = Buffer.from(content.contents);
+    const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (
+      !content.fileName.toLowerCase().endsWith(".png") ||
+      bytes.length > 4 * 1024 * 1024 ||
+      !bytes.subarray(0, signature.length).equals(signature)
+    ) {
+      throw new DesktopMainError({ message: "The requested asset is not a valid preview PNG." });
+    }
+    return `data:image/png;base64,${bytes.toString("base64")}`;
+  });
+  ipcMain.handle(channels.getManagedAssetModel, async (_event, assetId: unknown) => {
+    const id = await Schema.decodeUnknownPromise(
+      Schema.String.pipe(Schema.pattern(/^[a-f0-9]{32}$/)),
+    )(assetId);
+    const content = await assetManager.readAssetContent(id);
+    const bytes = Buffer.from(content.contents);
+    const previewError = managedGlbPreviewError(content.fileName, bytes);
+    if (previewError) throw new DesktopMainError({ message: previewError });
+    return new Uint8Array(bytes);
+  });
+  ipcMain.handle(channels.getLiveBlenderMcpStatus, () =>
+    Schema.decodeUnknownPromise(LiveBlenderMcpStatusSchema)(liveBlenderMcp.status()),
+  );
+  ipcMain.handle(channels.connectLiveBlenderMcp, () =>
+    liveBlenderMcp.connect().then((status) =>
+      Schema.decodeUnknownPromise(LiveBlenderMcpStatusSchema)(status),
+    ),
+  );
+  ipcMain.handle(channels.disconnectLiveBlenderMcp, () =>
+    liveBlenderMcp.disconnect().then((status) =>
+      Schema.decodeUnknownPromise(LiveBlenderMcpStatusSchema)(status),
+    ),
+  );
   ipcMain.handle(channels.importManagedAsset, async () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       throw new DesktopMainError({ message: "The BloxBot window is not available for asset import." });
@@ -364,18 +430,21 @@ const registerIpcHandlers = Effect.sync(() => {
     openCodeRuntime.runPromise(
       Effect.gen(function* () {
         const broker = yield* StudioMcpBroker;
+        const collectReport =
+          visualEngineReportCollector ??
+          createVisualEngineReportCollector({
+            listTools: () => Effect.runPromise(broker.listTools),
+            callTool: (name, args, options) =>
+              Effect.runPromise(broker.callTool(name, args, options)),
+            toolActivity: () => Effect.runPromise(broker.toolActivity),
+            mcpStatus: () => Effect.runPromise(broker.status),
+            serverGeneration: () => Effect.runSync(broker.serverGeneration),
+            assetManagerStatus: () => assetManager.status(),
+            assetSystem: () => assetManager.getSystem().catch(() => null),
+          });
+        visualEngineReportCollector = collectReport;
         return yield* Effect.tryPromise({
-          try: () =>
-            collectVisualEngineReport({
-              listTools: () => Effect.runPromise(broker.listTools),
-              callTool: (name, args, options) =>
-                Effect.runPromise(broker.callTool(name, args, options)),
-              toolActivity: () => Effect.runPromise(broker.toolActivity),
-              mcpStatus: () => Effect.runPromise(broker.status),
-              serverGeneration: () => Effect.runSync(broker.serverGeneration),
-              assetManagerStatus: () => assetManager.status(),
-              assetSystem: () => assetManager.getSystem().catch(() => null),
-            }),
+          try: () => collectReport(true),
           catch: (cause) =>
             new DesktopMainError({
               message: "Failed to inspect visual engine capabilities",

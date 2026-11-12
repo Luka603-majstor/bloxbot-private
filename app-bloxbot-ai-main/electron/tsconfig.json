@@ -7,8 +7,7 @@
     "strict": true,
     "noEmit": true,
     "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "types": ["node"]
+    "noUnusedParameters": true
   },
   "include": ["./**/*.ts", "../src/types/desktop.ts"]
 }

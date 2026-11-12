@@ -12,7 +12,7 @@ import {
   KNOWN_STUDIO_TOOLS,
   parseToolInputSchema,
 } from "./RobloxToolSchemas";
-import { isPermissionError } from "./RobloxPermissions";
+import { checkToolPermission, isPermissionError } from "./RobloxPermissions";
 import { getToolFallbackAdvice, ServiceContext } from "./RobloxToolFallbacks";
 
 export const VISUAL_TOOL_CATEGORIES: readonly {
@@ -72,12 +72,20 @@ export class RobloxCapabilityRegistry {
       const parsed = parseToolInputSchema(tool.inputSchema);
       const record = activityByName.get(tool.name);
       const isRunning = record !== undefined && record.finishedAt === null;
+      const policy = checkToolPermission(tool.name, {});
+      const requiresPermissionWithoutArguments =
+        parsed.state === "ok" && !policy.allowed && category !== "open_cloud";
+      const lastCallRequiresPermission = record?.error && isPermissionError(record.error);
 
-      let status: VisualToolStatus = "available";
-      if (isRunning && GENERATION_CATEGORIES.has(category)) {
-        status = "generation_running";
-      } else if (record?.error && isPermissionError(record.error)) {
+      let status: VisualToolStatus = parsed.state === "ok" ? "available" : "unsupported";
+      if (parsed.state === "ok" && (lastCallRequiresPermission || requiresPermissionWithoutArguments)) {
         status = "requires_permission";
+      } else if (
+        parsed.state === "ok" &&
+        isRunning &&
+        GENERATION_CATEGORIES.has(category)
+      ) {
+        status = "generation_running";
       }
 
       const known = KNOWN_STUDIO_TOOLS[tool.name];
@@ -96,7 +104,8 @@ export class RobloxCapabilityRegistry {
         status,
         schemaState: parsed.state,
         category,
-        lastError: record?.error ?? null,
+        lastError:
+          record?.error ?? (requiresPermissionWithoutArguments ? policy.reason ?? null : null),
         discovered: true,
         contextRequirements: known?.contextRequirements,
         fallback: fallbackAdvice.hasFallback ? fallbackAdvice.advice : null,
@@ -132,6 +141,7 @@ export class RobloxCapabilityRegistry {
       const item: DiscoveredToolItem = {
         name,
         description: known.description,
+        inputSchema: null,
         requiredArgs: [],
         optionalArgs: [],
         serverIdentity: this.serverIdentity,

@@ -343,9 +343,256 @@ def _luau_module(template: str) -> bytes:
         ),
         "animation": (
             "--!strict\nlocal AnimationController = {}\nAnimationController.__index = AnimationController\n\n"
-            "function AnimationController.new(animator: Animator)\n"
-            "    return setmetatable({ animator = animator }, AnimationController)\n"
+            "export type PlayOptions = { looped: boolean?, fadeTime: number?, speed: number?, priority: Enum.AnimationPriority? }\n"
+            "export type Controller = { model: Model, animator: Animator, tracks: { [Animation]: AnimationTrack } }\n\n"
+            "function AnimationController.new(model: Model, expectedRigType: Enum.HumanoidRigType?, customRigCompatibilityVerified: boolean?): (Controller?, string?)\n"
+            "    if not model:IsA(\"Model\") then return nil, \"Animation target must be a Model.\" end\n"
+            "    local humanoid = model:FindFirstChildOfClass(\"Humanoid\")\n"
+            "    local animator: Animator?\n"
+            "    if humanoid then\n"
+            "        if not expectedRigType then return nil, \"Provide the verified animation rig type before loading.\" end\n"
+            "        if humanoid.RigType ~= expectedRigType then return nil, \"Humanoid rig type is incompatible.\" end\n"
+            "        animator = humanoid:FindFirstChildOfClass(\"Animator\")\n"
+            "    else\n"
+            "        if customRigCompatibilityVerified ~= true then return nil, \"Verify custom rig skeleton compatibility before loading.\" end\n"
+            "        local controller = model:FindFirstChildOfClass(\"AnimationController\")\n"
+            "        animator = if controller then controller:FindFirstChildOfClass(\"Animator\") else nil\n"
+            "    end\n"
+            "    if not animator then return nil, \"A server-created Animator under Humanoid or AnimationController is required.\" end\n"
+            "    return setmetatable({ model = model, animator = animator, tracks = {} }, AnimationController), nil\n"
+            "end\n\n"
+            "function AnimationController.play(self: Controller, animation: Animation, options: PlayOptions?): (AnimationTrack?, string?)\n"
+            "    if not animation:IsA(\"Animation\") or animation.AnimationId == \"\" then return nil, \"A verified Animation instance with a non-empty ID is required.\" end\n"
+            "    local previous = self.tracks[animation]\n"
+            "    if previous then previous:Stop(math.clamp((options and options.fadeTime) or 0.15, 0, 2)); previous:Destroy() end\n"
+            "    local ok, result = pcall(function() return self.animator:LoadAnimation(animation) end)\n"
+            "    if not ok then return nil, tostring(result) end\n"
+            "    local track = result :: AnimationTrack\n"
+            "    track.Looped = (options and options.looped) == true\n"
+            "    track.Priority = (options and options.priority) or Enum.AnimationPriority.Action\n"
+            "    self.tracks[animation] = track\n"
+            "    track:Play(math.clamp((options and options.fadeTime) or 0.15, 0, 2), 1, math.clamp((options and options.speed) or 1, 0.1, 3))\n"
+            "    return track, nil\n"
+            "end\n\n"
+            "function AnimationController.stop(self: Controller, animation: Animation, fadeTime: number?)\n"
+            "    local track = self.tracks[animation]\n"
+            "    if track then track:Stop(math.clamp(fadeTime or 0.15, 0, 2)); track:Destroy(); self.tracks[animation] = nil end\n"
+            "end\n\n"
+            "function AnimationController.destroy(self: Controller)\n"
+            "    for animation in pairs(self.tracks) do self:stop(animation, 0) end\n"
             "end\n\nreturn AnimationController\n"
+        ),
+        "vfx": (
+            "--!strict\nlocal Debris = game:GetService(\"Debris\")\n"
+            "local TweenService = game:GetService(\"TweenService\")\n"
+            "local VFXLibrary = {}\n\n"
+            "local activeEmitters = 0\n"
+            "local MAX_ACTIVE_EMITTERS = 12\n"
+            "type Profile = { rate: number, lifetime: NumberRange, speed: NumberRange, burstCount: number, maxDuration: number }\n"
+            "local profiles: { [string]: Profile } = {\n"
+            "    rain = { rate = 18, lifetime = NumberRange.new(0.8, 1.8), speed = NumberRange.new(25, 38), burstCount = 0, maxDuration = 60 },\n"
+            "    leaves = { rate = 5, lifetime = NumberRange.new(2, 4), speed = NumberRange.new(0.5, 2), burstCount = 0, maxDuration = 30 },\n"
+            "    sparks = { rate = 0, lifetime = NumberRange.new(0.15, 0.45), speed = NumberRange.new(4, 10), burstCount = 10, maxDuration = 2 },\n"
+            "    collectible = { rate = 0, lifetime = NumberRange.new(0.25, 0.65), speed = NumberRange.new(1, 3), burstCount = 8, maxDuration = 2 },\n"
+            "}\n\n"
+            "function VFXLibrary.play(parent: Instance, profileName: string, verifiedTextureId: string, durationSeconds: number?): (ParticleEmitter?, string?)\n"
+            "    local profile = profiles[profileName]\n"
+            "    if not profile then return nil, \"Unknown VFX profile.\" end\n"
+            "    if not string.match(verifiedTextureId, \"^rbxassetid://%d+$\") then return nil, \"Supply a texture ID verified from an asset result or user input.\" end\n"
+            "    if not parent:IsA(\"Attachment\") and not parent:IsA(\"BasePart\") and not parent:IsA(\"Bone\") then return nil, \"VFX parent must be an Attachment, BasePart, or Bone.\" end\n"
+            "    if activeEmitters >= MAX_ACTIVE_EMITTERS then return nil, \"VFX emitter budget is full.\" end\n"
+            "    local ownedAttachment: Attachment?\n"
+            "    local emitterParent: Instance = parent\n"
+            "    if not parent:IsA(\"Attachment\") then\n"
+            "        ownedAttachment = Instance.new(\"Attachment\")\n"
+            "        ownedAttachment.Parent = parent\n"
+            "        emitterParent = ownedAttachment\n"
+            "    end\n"
+            "    local emitter = Instance.new(\"ParticleEmitter\")\n"
+            "    emitter.Texture = verifiedTextureId\n"
+            "    emitter.Rate = profile.rate\n"
+            "    emitter.Lifetime = profile.lifetime\n"
+            "    emitter.Speed = profile.speed\n"
+            "    emitter.Parent = emitterParent\n"
+            "    activeEmitters += 1\n"
+            "    emitter.Destroying:Once(function() activeEmitters = math.max(0, activeEmitters - 1) end)\n"
+            "    if profile.burstCount > 0 then\n"
+            "        emitter:Emit(profile.burstCount)\n"
+            "        if ownedAttachment then Debris:AddItem(ownedAttachment, profile.lifetime.Max + 0.5) else Debris:AddItem(emitter, profile.lifetime.Max + 0.5) end\n"
+            "    else\n"
+            "        local duration = math.clamp(durationSeconds or 10, 0.1, profile.maxDuration)\n"
+            "        task.delay(duration, function()\n"
+            "            if not emitter.Parent then return end\n"
+            "            emitter.Enabled = false\n"
+            "            if ownedAttachment then Debris:AddItem(ownedAttachment, profile.lifetime.Max + 0.5) else Debris:AddItem(emitter, profile.lifetime.Max + 0.5) end\n"
+            "        end)\n"
+            "    end\n"
+            "    return emitter, nil\n"
+            "end\n\n"
+            "function VFXLibrary.highlight(target: Instance, color: Color3, durationSeconds: number?): (Highlight?, string?)\n"
+            "    if not target:IsA(\"Model\") and not target:IsA(\"BasePart\") then return nil, \"Highlight target must be a Model or BasePart.\" end\n"
+            "    local highlight = Instance.new(\"Highlight\")\n"
+            "    highlight.Adornee = target\n"
+            "    highlight.FillColor = color\n"
+            "    highlight.FillTransparency = 0.55\n"
+            "    highlight.OutlineTransparency = 0.2\n"
+            "    highlight.DepthMode = Enum.HighlightDepthMode.Occluded\n"
+            "    highlight.Parent = target\n"
+            "    local duration = math.clamp(durationSeconds or 0.45, 0.1, 5)\n"
+            "    TweenService:Create(highlight, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { FillTransparency = 1, OutlineTransparency = 1 }):Play()\n"
+            "    Debris:AddItem(highlight, duration + 0.1)\n"
+            "    return highlight, nil\n"
+            "end\n\nreturn VFXLibrary\n"
+        ),
+        "audio": (
+            "--!strict\nlocal Debris = game:GetService(\"Debris\")\n"
+            "local TweenService = game:GetService(\"TweenService\")\n"
+            "local AudioService = {}\n"
+            "export type Options = { looped: boolean?, volume: number?, minDistance: number?, maxDistance: number?, soundGroup: SoundGroup?, cleanupSeconds: number? }\n\n"
+            "function AudioService.play(parent: Instance, verifiedSoundId: string, options: Options?): (Sound?, string?)\n"
+            "    if not string.match(verifiedSoundId, \"^rbxassetid://%d+$\") then return nil, \"Supply a SoundId verified from an asset result or user input.\" end\n"
+            "    local settings = options or {}\n"
+            "    local volume = settings.volume or 0.25\n"
+            "    local minDistance = settings.minDistance or 5\n"
+            "    local maxDistance = settings.maxDistance or 60\n"
+            "    if volume < 0 or volume > 10 or minDistance < 0 or maxDistance <= minDistance then return nil, \"Audio volume or rolloff distances are invalid.\" end\n"
+            "    local sound = Instance.new(\"Sound\")\n"
+            "    sound.SoundId = verifiedSoundId\n"
+            "    sound.Volume = volume\n"
+            "    sound.Looped = settings.looped == true\n"
+            "    sound.RollOffMode = Enum.RollOffMode.InverseTapered\n"
+            "    sound.RollOffMinDistance = minDistance\n"
+            "    sound.RollOffMaxDistance = maxDistance\n"
+            "    sound.SoundGroup = settings.soundGroup\n"
+            "    sound.Parent = parent\n"
+            "    if not sound.Looped then\n"
+            "        sound.Ended:Once(function() sound:Destroy() end)\n"
+            "        Debris:AddItem(sound, math.clamp(settings.cleanupSeconds or 30, 1, 120))\n"
+            "    end\n"
+            "    local ok, message = pcall(function() sound:Play() end)\n"
+            "    if not ok then sound:Destroy(); return nil, tostring(message) end\n"
+            "    return sound, nil\n"
+            "end\n\n"
+            "function AudioService.stop(sound: Sound, fadeTime: number?)\n"
+            "    if not sound:IsA(\"Sound\") then return end\n"
+            "    if fadeTime == nil or fadeTime <= 0 then sound:Stop(); sound:Destroy(); return end\n"
+            "    local duration = math.clamp(fadeTime, 0.05, 5)\n"
+            "    local tween = TweenService:Create(sound, TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), { Volume = 0 })\n"
+            "    tween.Completed:Once(function() if sound.Parent then sound:Stop(); sound:Destroy() end end)\n"
+            "    Debris:AddItem(sound, duration + 0.25)\n"
+            "    tween:Play()\n"
+            "end\n\n"
+            "function AudioService.waitUntilLoaded(sound: Sound, timeoutSeconds: number?): boolean\n"
+            "    if not sound.Parent then return false end\n"
+            "    if sound.IsLoaded then return true end\n"
+            "    local loadedSignal = Instance.new(\"BindableEvent\")\n"
+            "    local loaded = false\n"
+            "    local waiting = true\n"
+            "    local connection = sound.Loaded:Connect(function()\n"
+            "        loaded = true\n"
+            "        if waiting then loadedSignal:Fire() end\n"
+            "    end)\n"
+            "    task.delay(math.clamp(timeoutSeconds or 5, 0.1, 10), function()\n"
+            "        if waiting then loadedSignal:Fire() end\n"
+            "    end)\n"
+            "    if not loaded then loadedSignal.Event:Wait() end\n"
+            "    waiting = false\n"
+            "    connection:Disconnect()\n"
+            "    loadedSignal:Destroy()\n"
+            "    return sound.IsLoaded\n"
+            "end\n\nreturn AudioService\n"
+        ),
+        "ui": (
+            "--!strict\nlocal TweenService = game:GetService(\"TweenService\")\n"
+            "local UIComponents = {}\n"
+            "UIComponents.Tokens = {\n"
+            "    colors = { primary = Color3.fromRGB(37, 99, 235), surface = Color3.fromRGB(17, 24, 39), raised = Color3.fromRGB(31, 41, 55), text = Color3.fromRGB(249, 250, 251), muted = Color3.fromRGB(156, 163, 175), accent = Color3.fromRGB(245, 158, 11) },\n"
+            "    spacing = { 4, 8, 12, 16, 24, 32 },\n"
+            "    radius = { small = 4, medium = 8, large = 14 },\n"
+            "}\n\n"
+            "function UIComponents.createScreen(playerGui: PlayerGui, name: string, displayOrder: number?): ScreenGui\n"
+            "    assert(playerGui:IsA(\"PlayerGui\"), \"UI root must be a PlayerGui\")\n"
+            "    assert(playerGui:FindFirstChild(name) == nil, \"A UI with this name already exists; refusing to replace it\")\n"
+            "    local screen = Instance.new(\"ScreenGui\")\n"
+            "    screen.Name = name\n"
+            "    screen.ResetOnSpawn = false\n"
+            "    screen.DisplayOrder = math.clamp(displayOrder or 1, 0, 100)\n"
+            "    screen.Parent = playerGui\n"
+            "    return screen\n"
+            "end\n\n"
+            "function UIComponents.createPanel(parent: Instance, name: string, widthScale: number, heightScale: number): Frame\n"
+            "    local panel = Instance.new(\"Frame\")\n"
+            "    panel.Name = name\n"
+            "    panel.AnchorPoint = Vector2.new(0.5, 0.5)\n"
+            "    panel.Position = UDim2.fromScale(0.5, 0.5)\n"
+            "    panel.Size = UDim2.fromScale(math.clamp(widthScale, 0.1, 0.95), math.clamp(heightScale, 0.1, 0.95))\n"
+            "    panel.BackgroundColor3 = UIComponents.Tokens.colors.surface\n"
+            "    panel.BorderSizePixel = 0\n"
+            "    panel.Parent = parent\n"
+            "    local corner = Instance.new(\"UICorner\")\n"
+            "    corner.CornerRadius = UDim.new(0, UIComponents.Tokens.radius.large)\n"
+            "    corner.Parent = panel\n"
+            "    local stroke = Instance.new(\"UIStroke\")\n"
+            "    stroke.Color = UIComponents.Tokens.colors.muted\n"
+            "    stroke.Transparency = 0.72\n"
+            "    stroke.Parent = panel\n"
+            "    return panel\n"
+            "end\n\n"
+            "function UIComponents.createButton(parent: Instance, name: string, label: string): TextButton\n"
+            "    assert(parent:IsA(\"GuiObject\"), \"Button parent must be a GuiObject\")\n"
+            "    if not parent:FindFirstChildOfClass(\"UIListLayout\") and not parent:FindFirstChildOfClass(\"UIGridLayout\") then\n"
+            "        local layout = Instance.new(\"UIListLayout\")\n"
+            "        layout.Padding = UDim.new(0, UIComponents.Tokens.spacing[2])\n"
+            "        layout.SortOrder = Enum.SortOrder.LayoutOrder\n"
+            "        layout.Parent = parent\n"
+            "    end\n"
+            "    local button = Instance.new(\"TextButton\")\n"
+            "    button.Name = name\n"
+            "    button.Text = label\n"
+            "    button.Size = UDim2.new(1, 0, 0, 44)\n"
+            "    button.BackgroundColor3 = UIComponents.Tokens.colors.primary\n"
+            "    button.TextColor3 = UIComponents.Tokens.colors.text\n"
+            "    button.Font = Enum.Font.GothamMedium\n"
+            "    button.TextScaled = true\n"
+            "    button.AutoButtonColor = false\n"
+            "    button.Parent = parent\n"
+            "    local constraint = Instance.new(\"UITextSizeConstraint\")\n"
+            "    constraint.MinTextSize = 12\n"
+            "    constraint.MaxTextSize = 22\n"
+            "    constraint.Parent = button\n"
+            "    local corner = Instance.new(\"UICorner\")\n"
+            "    corner.CornerRadius = UDim.new(0, UIComponents.Tokens.radius.medium)\n"
+            "    corner.Parent = button\n"
+            "    local stroke = Instance.new(\"UIStroke\")\n"
+            "    stroke.Color = UIComponents.Tokens.colors.muted\n"
+            "    stroke.Transparency = 0.8\n"
+            "    stroke.Parent = button\n"
+            "    local function setColor(color: Color3)\n"
+            "        TweenService:Create(button, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundColor3 = color }):Play()\n"
+            "    end\n"
+            "    button.MouseEnter:Connect(function() setColor(UIComponents.Tokens.colors.accent) end)\n"
+            "    button.MouseLeave:Connect(function() setColor(UIComponents.Tokens.colors.primary) end)\n"
+            "    return button\n"
+            "end\n\n"
+            "function UIComponents.bindResponsiveScale(screen: ScreenGui, camera: Camera): () -> ()\n"
+            "    local scale = Instance.new(\"UIScale\")\n"
+            "    scale.Parent = screen\n"
+            "    local function update()\n"
+            "        local viewport = camera.ViewportSize\n"
+            "        scale.Scale = math.clamp(math.min(viewport.X / 1280, viewport.Y / 720), 0.72, 1.1)\n"
+            "    end\n"
+            "    update()\n"
+            "    local connection = camera:GetPropertyChangedSignal(\"ViewportSize\"):Connect(update)\n"
+            "    local disconnected = false\n"
+            "    local function disconnect()\n"
+            "        if disconnected then return end\n"
+            "        disconnected = true\n"
+            "        connection:Disconnect()\n"
+            "        if scale.Parent then scale:Destroy() end\n"
+            "    end\n"
+            "    screen.Destroying:Once(disconnect)\n"
+            "    return disconnect\n"
+            "end\n\nreturn UIComponents\n"
         ),
     }
     return templates[template].encode("utf-8")
@@ -894,6 +1141,8 @@ class PipelineExecutor:
             return {"route": "local-ollama", "model": model, "context_tokens": context, "text": generated}
         if kind == "blender.mesh":
             return await self._blender(task.name, params, report)
+        if kind == "blender.asset":
+            return await self._blender_asset(task.name, params, report)
         if kind == "comfy.generate":
             await report(0.1, "Checking local ComfyUI checkpoint list.")
             try:
@@ -1468,23 +1717,16 @@ class PipelineExecutor:
             }
         blender = find_blender()
         if not blender:
-            fallback = TaskCreate(kind="mesh.cube", name=name, parameters={"size": params.get("size", 2)})
-            outcome = await self.execute(fallback, report)
-            outcome["route"] = "procedural-fallback"
-            outcome["requested_route"] = "blender"
-            outcome["limitation"] = (
-                "Blender is not installed; generated a validated OBJ instead. "
-                "Vehicle geometry and GLB/FBX export require Blender."
-            )
-            return outcome
+            raise RuntimeError("Blender is not installed; this task cannot produce its requested Blender model.")
         output_dir = self.root / "tmp"
         output_dir.mkdir(parents=True, exist_ok=True)
         output_base = output_dir / f"{hashlib.sha256(name.encode()).hexdigest()[:8]}_{uuid.uuid4().hex}"
         script = Path(__file__).with_name("blender_generate.py").resolve()
         shape = params.get("shape", "cube")
-        await report(0.1, f"Launching Blender in background to build {shape} and export {export_format.upper()}.")
+        await report(0, f"Launching Blender to build {shape}; progress is unavailable until export completes.")
         process = await asyncio.create_subprocess_exec(
-            str(blender), "--background", "--python-exit-code", "1", "--python", str(script),
+            str(blender), "--background", "--factory-startup", "--python-exit-code", "1",
+            "--python", str(script),
             "--", shape, str(params.get("size", 2)), export_format, str(output_base),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
@@ -1543,6 +1785,150 @@ class PipelineExecutor:
             "validation": {"valid": True, "issues": []},
         }
 
+    async def _blender_asset(self, name: str, params: dict[str, Any], report: Progress) -> dict[str, Any]:
+        blender = find_blender()
+        if not blender:
+            raise RuntimeError("Blender is not installed; this profile-driven asset requires Blender.")
+
+        export_format = params.get("format", "glb")
+        formats = ("glb", "fbx") if export_format == "both" else (export_format,)
+        output_dir = self.root / "tmp"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_base = output_dir / f"asset_{uuid.uuid4().hex}"
+        spec_path = output_base.with_suffix(".json")
+        report_path = output_base.with_name(f"{output_base.name}_quality.json")
+        preview_path = output_base.with_name(f"{output_base.name}_preview.png")
+        spec = {
+            "name": name,
+            "profile": params.get("profile", "modern_house"),
+            "style": params.get("style", "modern"),
+            "width": params.get("width"),
+            "height": params.get("height"),
+            "depth": params.get("depth"),
+            "floors": params.get("floors"),
+            "seed": params.get("seed", 7),
+            "features": params.get("features", []),
+        }
+        script = Path(__file__).with_name("blender_asset_generate.py").resolve()
+        output_files = [output_base.with_suffix(f".{extension}") for extension in formats]
+        await report(
+            0,
+            f"Blender is building the trusted {spec['profile']} template; progress is unavailable until export completes.",
+        )
+        try:
+            spec_path.write_text(json.dumps(spec, ensure_ascii=True), encoding="utf-8")
+            process = await asyncio.create_subprocess_exec(
+                str(blender),
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(script),
+                "--",
+                str(spec_path),
+                str(output_base),
+                export_format,
+                str(report_path),
+                str(preview_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(), timeout=180)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise TimeoutError("Blender asset generation exceeded its 180-second limit.")
+            except asyncio.CancelledError:
+                process.kill()
+                await process.wait()
+                raise
+
+            if process.returncode != 0 or any(not path.is_file() for path in output_files):
+                message = output.decode("utf-8", errors="replace")[-2000:]
+                raise RuntimeError(f"Blender asset generation failed: {message}")
+            if not report_path.is_file() or not preview_path.is_file():
+                raise RuntimeError("Blender did not produce its quality report and visual preview.")
+            quality = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(quality, dict) or quality.get("valid") is not True:
+                raise RuntimeError("Blender quality inspection rejected the generated asset.")
+
+            preview_issues = validate_asset_file(preview_path, "image/png")
+            if preview_issues:
+                raise RuntimeError(f"Blender preview failed validation: {'; '.join(preview_issues)}")
+            preview_contents = preview_path.read_bytes()
+            if len(preview_contents) > 4 * 1024 * 1024:
+                raise RuntimeError("Blender preview exceeds the 4 MiB limit.")
+            preview_result = self._commit(
+                f"{name}_preview",
+                "image",
+                f"{name}_preview.png",
+                "image/png",
+                preview_contents,
+                {
+                    "source": "local-blender-preview",
+                    "profile": spec["profile"],
+                    "style": spec["style"],
+                    "dimensions": quality["dimensions"],
+                },
+            )
+            preview_asset = preview_result["asset"]
+
+            assets = []
+            for output_file in output_files:
+                media_type = (
+                    "model/gltf-binary"
+                    if output_file.suffix == ".glb"
+                    else "application/octet-stream"
+                )
+                issues = validate_asset_file(output_file, media_type)
+                if issues:
+                    raise RuntimeError(
+                        f"Blender produced an invalid {output_file.suffix[1:].upper()}: {'; '.join(issues)}"
+                    )
+                if output_file.stat().st_size > MAX_IMPORT_BYTES:
+                    raise RuntimeError("Generated model exceeds the 20 MiB local import limit.")
+                committed = self._commit(
+                    f"{name}_{output_file.suffix[1:]}",
+                    "mesh",
+                    f"{name}{output_file.suffix}",
+                    media_type,
+                    output_file.read_bytes(),
+                    {
+                        "format": output_file.suffix[1:].upper(),
+                        "source": "local-blender-profile",
+                        "profile": spec["profile"],
+                        "style": spec["style"],
+                        "dimensions": quality["dimensions"],
+                        "floors": quality["floors"],
+                        "mesh_count": quality["mesh_count"],
+                        "vertex_count": quality["vertex_count"],
+                        "face_count": quality["face_count"],
+                        "materials": quality["materials"],
+                        "quality_report": quality,
+                        "preview_asset_id": preview_asset["id"],
+                    },
+                )
+                assets.append(committed["asset"])
+            await report(1, "Blender output passed file and geometry checks and is stored locally for review.")
+            return {
+                "route": "local-blender-profile",
+                "assets": assets,
+                "asset": assets[0],
+                "formats": [extension.upper() for extension in formats],
+                "quality_report": quality,
+                "preview_asset": preview_asset,
+                "validation": {"valid": True, "issues": []},
+                "approval_required_before_studio_import_or_upload": True,
+            }
+        finally:
+            spec_path.unlink(missing_ok=True)
+            report_path.unlink(missing_ok=True)
+            preview_path.unlink(missing_ok=True)
+            for output_file in output_files:
+                output_file.unlink(missing_ok=True)
+
     async def _orchestrate_city(self, task: TaskCreate, report: Progress) -> dict[str, Any]:
         grid = task.parameters.get("grid", 3)
         spacing = task.parameters.get("spacing", 16)
@@ -1550,7 +1936,7 @@ class PipelineExecutor:
         artifacts = []
         stages = [
             TaskCreate(kind="mesh.city", name=f"{task.name}_world", parameters={"grid": grid, "spacing": spacing}),
-            TaskCreate(kind="blender.mesh", name=f"{task.name}_landmark", parameters={"shape": "cube", "size": 6}),
+            TaskCreate(kind="mesh.cube", name=f"{task.name}_landmark", parameters={"size": 6}),
             TaskCreate(kind="texture.pbr", name=f"{task.name}_graphics", parameters={"resolution": resolution, "seed": 17}),
             TaskCreate(kind="luau.module", name=f"{task.name}_gameplay", parameters={"template": "gameplay"}),
             TaskCreate(kind="audio.tone", name=f"{task.name}_audio", parameters={"frequency": 220, "duration": 1.5, "volume": 0.08}),
