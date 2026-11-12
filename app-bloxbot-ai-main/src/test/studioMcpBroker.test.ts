@@ -32,6 +32,25 @@ const tools: Tool[] = [
   },
 ];
 
+const rollbackTools: Tool[] = [
+  "script_read",
+  "multi_edit",
+  "execute_luau",
+  "list_roblox_studios",
+].map((name) => ({
+  name,
+  description: `${name} for rollback tests`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      studio_id: { type: "string" },
+      script_path: { type: "string" },
+      code: { type: "string" },
+      datamodel_type: { type: "string" },
+    },
+  },
+}));
+
 function fakeUpstream(overrides: Partial<StudioMcpUpstream> = {}): StudioMcpUpstream {
   return {
     listTools: vi.fn().mockResolvedValue({ tools }),
@@ -357,8 +376,16 @@ describe("Studio MCP startup (#106)", () => {
     let source = "print('before')";
     const calls: string[] = [];
     const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
       callTool: vi.fn(async (name, args) => {
-        calls.push(name);
+        if (name !== "list_roblox_studios") calls.push(name);
+        if (name === "list_roblox_studios") {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
+            ],
+          };
+        }
         if (name === "script_read") return { content: [{ type: "text", text: source }] };
         if (name === "multi_edit") {
           source = "print('after')";
@@ -421,7 +448,15 @@ describe("Studio MCP startup (#106)", () => {
   it("refuses a rollback if Studio's script source changed after the edit", async () => {
     let source = "print('before')";
     const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
       callTool: vi.fn(async (name) => {
+        if (name === "list_roblox_studios") {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
+            ],
+          };
+        }
         if (name === "script_read") return { content: [{ type: "text", text: source }] };
         if (name === "multi_edit") {
           source = "print('after')";

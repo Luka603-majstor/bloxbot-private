@@ -56,7 +56,7 @@ const ALL_KINDS: NotificationKinds = { finished: true, waiting: true, failed: tr
 let enabledKinds: NotificationKinds = ALL_KINDS;
 let soundEnabled = true;
 let nextSystemId = 0;
-let unsubscribeFromClicks: (() => void) | undefined;
+let clickListenerRegistered = false;
 const clickHandlers = new Map<string, () => void>();
 
 export function setNotificationPreferences(kinds: NotificationKinds, sound: boolean): void {
@@ -130,10 +130,13 @@ function showSystem(name: string, title: string, options: SystemOptions): Promis
   if (clickHandlers.size > MAX_CLICK_HANDLERS) {
     clickHandlers.delete(clickHandlers.keys().next().value as string);
   }
-  unsubscribeFromClicks ??= desktop.onSystemNotificationClick((clickedId) => {
-    clickHandlers.get(clickedId)?.();
-    clickHandlers.delete(clickedId);
-  });
+  if (!clickListenerRegistered) {
+    clickListenerRegistered = true;
+    desktop.onSystemNotificationClick((clickedId) => {
+      clickHandlers.get(clickedId)?.();
+      clickHandlers.delete(clickedId);
+    });
+  }
   return desktop.showSystemNotification({ id, title, body: options.body ?? "" }).then(
     (shown) => {
       if (shown) {

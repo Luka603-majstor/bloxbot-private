@@ -66,6 +66,7 @@ export const KNOWN_STUDIO_TOOLS: Readonly<Record<string, KnownToolDefinition>> =
   },
 
   // Studio and playtesting
+  
   list_roblox_studios: {
     category: "studio",
     description: "List connected Roblox Studio instances.",

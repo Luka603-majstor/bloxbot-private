@@ -18,6 +18,7 @@ import {
   validateBuildingComposition,
   validateEnvironmentComposition,
 } from "./RealisticEnvironmentRules";
+import { planSceneSections } from "./SceneSectionPlanner";
 import { enhanceVisualPrompt } from "./VisualPromptIntelligence";
 
 export interface ScenePlanningOptions {
@@ -258,12 +259,31 @@ export class VisualScenePlanner {
       ],
     };
 
+    const isInterior = /\b(interior|room|house|apartment|home|building interior)\b/.test(lower);
+    const isOpenArea = /\b(forest|wilderness|island|park|field|desert|mountain|landscape)\b/.test(lower);
+    const sectionPlan = planSceneSections({
+      planId: id,
+      description,
+      dimensions,
+      scope: isInterior ? "interior" : isOpenArea ? "open_area" : "complete_scene",
+      realismLevel,
+      singleArea: isOpenArea && dimensions.size[0] <= 320 && dimensions.size[2] <= 320,
+      containerRoot: "Workspace.GeneratedScene",
+      supportingAssets: assetRequests.map((request) => request.name),
+      promptFor: (section) => enhanceVisualPrompt(
+        `${description}. Generate only ${section.label} within the supplied bounding box; do not create content outside it.`,
+        isInterior ? "interiors" : isOpenArea ? "nature" : "urban",
+      ).enhancedPrompt,
+    });
+
     return {
       id,
       title: description.slice(0, 48),
       description,
       realismLevel,
       dimensions,
+      sectioning: sectionPlan.sectioning,
+      sections: sectionPlan.sections,
       environment,
       buildings,
       assetRequests,
@@ -290,6 +310,11 @@ export class VisualScenePlanner {
         },
       ],
       qualityReport,
+      gameplayRequirements: [],
+      performanceRequirements: [
+        `Keep estimated triangle count at or below ${maxRecommended.toLocaleString()} per scene plan.`,
+        ...(estimatedTriangles > 80_000 ? ["Enable streaming for the generated environment."] : []),
+      ],
       createdAt: Date.now(),
     };
   }

@@ -167,7 +167,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     detailedAnalyticsEnabledRef.current = detailedEnabled;
     setDetailedAnalyticsEnabledState(detailedEnabled);
     setDetailedAnalyticsCollection(detailedEnabled);
-  }, [configData, setDetailedAnalyticsEnabled]);
+  }, [configData, setDetailedAnalyticsEnabled, applyNotifications]);
 
   // Restore a valid last-used model and clear selections whose provider disconnected.
   useEffect(() => {

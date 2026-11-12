@@ -184,12 +184,98 @@ export interface VisualQualityReport {
   recommendations: string[];
 }
 
+export type AssetSearchCategory =
+  | "Model"
+  | "MeshPart"
+  | "Decal"
+  | "Texture"
+  | "Audio"
+  | "Animation";
+
+/**
+ * The Creator Store query a plan would run for a request. Kept beside the plan
+ * types because both the planner output and the search ranker speak it.
+ */
+export interface AssetSearchQuery {
+  keyword: string;
+  assetType: AssetSearchCategory;
+  freeOnly: boolean;
+  /** Relevance keywords sent alongside the main term. */
+  keywords: string[];
+}
+
+/**
+ * Where an object comes from. These are the four tiers of the decision hierarchy;
+ * a plan records the tier it chose so the asset mix stays auditable and never
+ * silently collapses into primitive-part construction.
+ */
+export type AssetProvenance =
+  | "creator_store_search"
+  | "local_library"
+  | "roblox_ai_generation"
+  | "blender_bridge"
+  | "modular_kit";
+
+/**
+ * A goal that has to be met when a chosen strategy runs. The planner states
+ * measurable obligations so callers can check the result instead of trusting it.
+ */
+export type PlanValidationRequirement =
+  | "studio_target_verified"
+  | "existing_children_preserved"
+  | "user_approval"
+  | "script_security_inspection"
+  | "bounding_box_respected"
+  | "collision_fidelity_set";
+
+/** How a scene plan was cut into generation sections. */
+export interface SceneSectionSummary {
+  /** Which sectioning rule ran: room height, section grid, or single open area. */
+  rule: "interior_room" | "section_grid" | "single_area";
+  purpose: string;
+}
+
+export type SectionPurpose =
+  | "open_area"
+  | "lot"
+  | "block"
+  | "interior_room"
+  | "ground_plane";
+
+/**
+ * One spatial slice of a scene. Every section carries its own bounding box,
+ * position and placement instructions so it can execute separately.
+ */
+export interface SceneSection {
+  id: string;
+  label: string;
+  /** Index in reading order; sections are generated in this order. */
+  order: number;
+  purpose: SectionPurpose;
+  bounds: BoundingBox3D;
+  /** World position of the section's center, in studs. */
+  position: [number, number, number];
+  /** Folder the section's content should be grouped under once generated. */
+  containerPath: string;
+  prompt: string;
+  referenceImages?: string[];
+  supportingAssets: string[];
+  requireUserApproval: boolean;
+  validationRequirements: PlanValidationRequirement[];
+  /** Set once the owning job has started or completed. */
+  generationJobId?: string;
+}
+
 export interface VisualScenePlan {
   id: string;
   title: string;
   description: string;
   realismLevel: RealismLevel;
   dimensions: BoundingBox3D;
+  /** The split decision for this scene, so callers never re-derive it. */
+  sectioning: SceneSectionSummary;
+  /** Every section the scene is generated in, in generation order. */
+  sections: SceneSection[];
   environment: EnvironmentSpecification;
   buildings: BuildingSpecification[];
   assetRequests: VisualAssetRequest[];
@@ -198,5 +284,21 @@ export interface VisualScenePlan {
   vfx: VFXSpecification[];
   audio: AudioSpecification[];
   qualityReport: VisualQualityReport;
+  /** Requirements for the experience itself, kept apart from its assets. */
+  gameplayRequirements: string[];
+  performanceRequirements: string[];
   createdAt: number;
+}
+
+/** Result of resolving a plan against live capabilities. */
+export interface PlanResolutionSummary {
+  planId: string;
+  totalRequests: number;
+  /** Requests per chosen strategy, for detecting primitive-part overuse. */
+  strategyCounts: Record<AssetDecisionStrategy, number>;
+  /** Objects left with no better option than primitive Parts. */
+  primitivePartOnlyRequests: number;
+  unresolvedRequests: string[];
+  /** True when at least one request is handled by anything other than primitives. */
+  visualStrategyApplied: boolean;
 }
