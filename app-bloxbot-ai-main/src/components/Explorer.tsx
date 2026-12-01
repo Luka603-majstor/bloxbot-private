@@ -421,10 +421,38 @@ export default function Explorer({ collapsed, sessionBusy, onToggle }: ExplorerP
         occurrences: node.occurrences,
       } as ExplorerEdit;
       try {
-        const { name } = await desktop.editExplorerObject(studioId, request);
+        const result = await desktop.editExplorerObject(studioId, request);
         posthog.capture("object_edited", analyticsProperties("explorer", { action: edit.action }));
-        onDone(name);
+        onDone(result.name);
         requestSync({ force: true });
+        const rollbackId = result.rollbackId;
+        if (rollbackId && result.undoSnapshot) {
+          const { undoSnapshot } = result;
+          const display = (value: string) =>
+            value.length > 100 ? `${value.slice(0, 100)}…` : value;
+          const before = undoSnapshot.beforePresent ? display(undoSnapshot.before) : "(absent)";
+          const after = undoSnapshot.afterPresent ? display(undoSnapshot.after) : "(absent)";
+          notify.success("Studio change applied", {
+            name: "explorer_edit_undo",
+            description: `${undoSnapshot.field}: ${before} -> ${after}. Undo is available only while the value is unchanged.`,
+            action: {
+              label: "Undo",
+              onClick: () => {
+                void desktop
+                  .rollbackStudioExplorerEdit(studioId, rollbackId)
+                  .then(() => {
+                    notify.success("Studio change rolled back");
+                    requestSync({ force: true });
+                  })
+                  .catch((error: unknown) => {
+                    notify.error("Couldn't safely roll back this change", {
+                      description: editErrorMessage(error),
+                    });
+                  });
+              },
+            },
+          });
+        }
       } catch (error) {
         console.error(`[explorer] couldn't ${edit.action} an object`, error);
         posthog.capture(

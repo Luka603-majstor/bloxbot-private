@@ -119,6 +119,21 @@ describe("VisualPromptIntelligence", () => {
     expect(enhanced.negativePrompt).toBeDefined();
     expect(enhanced.robloxBudgets.maxRecommendedTriangles).toBeGreaterThan(0);
   });
+
+  it("keeps the user request, scale source, and required components explicit", () => {
+    const enhanced = enhanceVisualPrompt("Small blue bakery with a side entrance", "architecture", {
+      dimensionsStuds: [12, 8, 10],
+      dimensionSource: "user",
+      components: [{ name: "Entrance", purpose: "side access" }],
+    });
+
+    expect(enhanced.enhancedPrompt).toContain(
+      "USER REQUEST — preserve this subject and intent without adding unrelated objects: Small blue bakery with a side entrance",
+    );
+    expect(enhanced.enhancedPrompt).toContain("12 x 8 x 10 Roblox studs (user");
+    expect(enhanced.enhancedPrompt).toContain("Entrance (side access)");
+    expect(enhanced.enhancedPrompt).toContain("do not invent text, branding");
+  });
 });
 
 describe("RealisticEnvironmentRules", () => {

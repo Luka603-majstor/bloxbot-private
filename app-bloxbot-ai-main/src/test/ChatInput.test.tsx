@@ -285,7 +285,9 @@ describe("ChatInput", () => {
     expect(args.system).toContain(studio.promptReference);
     expect(args.system).toContain("Use a bright, playful palette.");
     expect(args.system).toContain("Do not create scripts in Workspace.");
-    expect(args.system).toContain("multi-step build or implementation request");
+    expect(args.system).toContain(
+      "For every multi-step build, code change, model workflow, or playtest",
+    );
     expect(args.system).toContain("todowrite");
   });
 

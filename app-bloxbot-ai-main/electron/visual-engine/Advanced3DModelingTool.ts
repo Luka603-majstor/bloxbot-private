@@ -98,12 +98,14 @@ export const advanced3DModelingTool: Tool = {
 export const modelGeometryValidationTool: Tool = {
   name: MODEL_GEOMETRY_VALIDATION_TOOL_NAME,
   description:
-    "Check caller-supplied observed model bounds, component containment, attachment distances, forbidden overlaps, ground contact, material labels, and triangle budget. Supply values from actual discovered Blender/Studio results; this validator does not fetch MCP data or perform visual inspection.",
+    "Check caller-supplied observed dimensions, pivot, component containment, collision flags, hierarchy paths, attachment distances, forbidden overlaps, ground contact, material labels, and triangle budget. Supply values from actual discovered Blender/Studio results. A passing measurement report is not production-ready until visual inspection is performed.",
   inputSchema: {
     type: "object",
     properties: {
       expected_dimensions: vectorSchema,
       observed_bounds: boundsSchema,
+      expected_pivot: vectorSchema,
+      observed_pivot: vectorSchema,
       component_bounds: {
         type: "array",
         items: {
@@ -113,6 +115,39 @@ export const modelGeometryValidationTool: Tool = {
           additionalProperties: false,
         },
       },
+      collision_checks: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            component_id: { type: "string", minLength: 1 },
+            expected: {
+              type: "object",
+              properties: {
+                can_collide: { type: "boolean" },
+                can_touch: { type: "boolean" },
+                can_query: { type: "boolean" },
+              },
+              required: ["can_collide", "can_touch", "can_query"],
+              additionalProperties: false,
+            },
+            observed: {
+              type: "object",
+              properties: {
+                can_collide: { type: "boolean" },
+                can_touch: { type: "boolean" },
+                can_query: { type: "boolean" },
+              },
+              required: ["can_collide", "can_touch", "can_query"],
+              additionalProperties: false,
+            },
+          },
+          required: ["component_id", "expected", "observed"],
+          additionalProperties: false,
+        },
+      },
+      expected_hierarchy: { type: "array", items: { type: "string" } },
+      observed_hierarchy: { type: "array", items: { type: "string" } },
       attachment_checks: {
         type: "array",
         items: {
@@ -420,7 +455,12 @@ export function validateModelGeometryTool(args: Record<string, unknown>): CallTo
     const allowed = new Set([
       "expected_dimensions",
       "observed_bounds",
+      "expected_pivot",
+      "observed_pivot",
       "component_bounds",
+      "collision_checks",
+      "expected_hierarchy",
+      "observed_hierarchy",
       "attachment_checks",
       "forbidden_overlaps",
       "expected_ground_y",
@@ -446,6 +486,41 @@ export function validateModelGeometryTool(args: Record<string, unknown>): CallTo
         return {
           id: item.id,
           bounds: readBounds(item.bounds, `component_bounds[${index}].bounds`),
+        };
+      });
+    }
+    let collisionChecks: ObservedModelGeometry["collisionChecks"];
+    if (args.collision_checks !== undefined) {
+      if (!Array.isArray(args.collision_checks)) {
+        throw new TypeError("collision_checks must be an array.");
+      }
+      collisionChecks = args.collision_checks.map((item, index) => {
+        if (
+          !isRecord(item) ||
+          typeof item.component_id !== "string" ||
+          !isRecord(item.expected) ||
+          !isRecord(item.observed)
+        ) {
+          throw new TypeError(`collision_checks[${index}] must include component_id, expected, and observed flags.`);
+        }
+        const readFlags = (flags: Record<string, unknown>, label: string) => {
+          if (
+            typeof flags.can_collide !== "boolean" ||
+            typeof flags.can_touch !== "boolean" ||
+            typeof flags.can_query !== "boolean"
+          ) {
+            throw new TypeError(`${label} must contain boolean can_collide, can_touch, and can_query values.`);
+          }
+          return {
+            canCollide: flags.can_collide,
+            canTouch: flags.can_touch,
+            canQuery: flags.can_query,
+          };
+        };
+        return {
+          componentId: item.component_id,
+          expected: readFlags(item.expected, `collision_checks[${index}].expected`),
+          observed: readFlags(item.observed, `collision_checks[${index}].observed`),
         };
       });
     }
@@ -497,7 +572,20 @@ export function validateModelGeometryTool(args: Record<string, unknown>): CallTo
     const observation: ObservedModelGeometry = {
       expectedDimensions: readVector(args.expected_dimensions, "expected_dimensions"),
       observedBounds: readBounds(args.observed_bounds, "observed_bounds"),
+      ...(args.expected_pivot === undefined
+        ? {}
+        : { expectedPivot: readVector(args.expected_pivot, "expected_pivot") }),
+      ...(args.observed_pivot === undefined
+        ? {}
+        : { observedPivot: readVector(args.observed_pivot, "observed_pivot") }),
       ...(componentBounds === undefined ? {} : { componentBounds }),
+      ...(collisionChecks === undefined ? {} : { collisionChecks }),
+      ...(args.expected_hierarchy === undefined
+        ? {}
+        : { expectedHierarchy: readStringArray(args.expected_hierarchy, "expected_hierarchy") }),
+      ...(args.observed_hierarchy === undefined
+        ? {}
+        : { observedHierarchy: readStringArray(args.observed_hierarchy, "observed_hierarchy") }),
       ...(attachmentChecks === undefined ? {} : { attachmentChecks }),
       ...(forbiddenOverlaps === undefined ? {} : { forbiddenOverlaps }),
       ...(expectedGroundY === undefined ? {} : { expectedGroundY }),

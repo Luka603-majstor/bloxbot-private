@@ -22,8 +22,10 @@ import {
   type OpenCodeInfo,
   OpenCodeInfoSchema,
   type OpenCodeStartupProgress,
+  type StudioBuildPlan,
   type StudioMcpStatus,
   StudioMcpStatusSchema,
+  type StudioScriptChangeReview,
   type SystemNotification,
   type UpdateInfo,
   UpdateInfoSchema,
@@ -55,10 +57,30 @@ interface DesktopEffects {
     studioId: string,
     edit: ExplorerEdit,
   ) => Effect.Effect<ExplorerEditResult, DesktopError>;
+  readonly rollbackStudioExplorerEdit: (
+    studioId: string,
+    changeId: string,
+  ) => Effect.Effect<void, DesktopError>;
   readonly rollbackStudioScriptChange: (
     studioId: string,
     changeId: string,
   ) => Effect.Effect<void, DesktopError>;
+  readonly decideStudioAssetInsertion: (
+    studioId: string,
+    assetId: string,
+    approved: boolean,
+  ) => Effect.Effect<boolean, DesktopError>;
+  readonly listPendingStudioScriptReviews: (
+    studioId: string,
+  ) => Effect.Effect<readonly StudioScriptChangeReview[], DesktopError>;
+  readonly decideStudioScriptReview: (
+    studioId: string,
+    reviewId: string,
+    approved: boolean,
+  ) => Effect.Effect<boolean, DesktopError>;
+  readonly getStudioBuildPlan: (
+    studioId: string,
+  ) => Effect.Effect<StudioBuildPlan | null, DesktopError>;
   readonly syncExplorerTree: (
     studioId: string,
     request: ExplorerSyncRequest,
@@ -114,8 +136,18 @@ const browserEffects: DesktopEffects = {
     Effect.fail(new DesktopError({ message: "Explorer requires the desktop app." })),
   editExplorerObject: () =>
     Effect.fail(new DesktopError({ message: "Explorer requires the desktop app." })),
+  rollbackStudioExplorerEdit: () =>
+    Effect.fail(new DesktopError({ message: "Explorer rollback requires the desktop app." })),
   rollbackStudioScriptChange: () =>
     Effect.fail(new DesktopError({ message: "Script rollback requires the desktop app." })),
+  decideStudioAssetInsertion: () =>
+    Effect.fail(new DesktopError({ message: "Asset insertion review requires the desktop app." })),
+  listPendingStudioScriptReviews: () =>
+    Effect.fail(new DesktopError({ message: "Script review requires the desktop app." })),
+  decideStudioScriptReview: () =>
+    Effect.fail(new DesktopError({ message: "Script review requires the desktop app." })),
+  getStudioBuildPlan: () =>
+    Effect.fail(new DesktopError({ message: "The build plan requires the desktop app." })),
   syncExplorerTree: () =>
     Effect.fail(new DesktopError({ message: "Explorer requires the desktop app." })),
   getOpenCodeInfo: Effect.fail(
@@ -201,9 +233,68 @@ function makeBridgeEffects(api: DesktopApi): DesktopEffects {
       invoke("Failed to change this object in Studio", () =>
         api.editExplorerObject(studioId, edit),
       ).pipe(decodeBridgeValue("Studio's answer is invalid", ExplorerEditResultSchema)),
+    rollbackStudioExplorerEdit: (studioId, changeId) =>
+      invoke("Failed to roll back this Explorer change", () =>
+        api.rollbackStudioExplorerEdit(studioId, changeId),
+      ),
     rollbackStudioScriptChange: (studioId, changeId) =>
       invoke("Failed to roll back the Studio script", () =>
         api.rollbackStudioScriptChange(studioId, changeId),
+      ),
+    decideStudioAssetInsertion: (studioId, assetId, approved) =>
+      invoke("Failed to submit the asset insertion review", () =>
+        api.decideStudioAssetInsertion(studioId, assetId, approved),
+      ).pipe(decodeBridgeValue("Asset insertion review response is invalid", Schema.Boolean)),
+    listPendingStudioScriptReviews: (studioId) =>
+      invoke("Failed to load pending script reviews", () =>
+        api.listPendingStudioScriptReviews(studioId),
+      ).pipe(
+        decodeBridgeValue(
+          "Pending script reviews are invalid",
+          Schema.Array(
+            Schema.Struct({
+              id: Schema.String,
+              studioId: Schema.String,
+              path: Schema.String,
+              summary: Schema.String,
+              diff: Schema.String,
+              createdAt: Schema.Number,
+            }),
+          ),
+        ),
+      ),
+    decideStudioScriptReview: (studioId, reviewId, approved) =>
+      invoke("Failed to submit the script review decision", () =>
+        api.decideStudioScriptReview(studioId, reviewId, approved),
+      ).pipe(decodeBridgeValue("Script review response is invalid", Schema.Boolean)),
+    getStudioBuildPlan: (studioId) =>
+      invoke("Failed to load the Studio build plan", () => api.getStudioBuildPlan(studioId)).pipe(
+        decodeBridgeValue(
+          "Studio build plan is invalid",
+          Schema.NullOr(
+            Schema.Struct({
+              projectKey: Schema.String,
+              tasks: Schema.Array(
+                Schema.Struct({
+                  id: Schema.String,
+                  title: Schema.String,
+                  status: Schema.Literal("pending", "in_progress", "completed"),
+                }),
+              ),
+              requiredChecks: Schema.Array(Schema.String),
+              checkResults: Schema.Array(
+                Schema.Struct({
+                  checkId: Schema.String,
+                  toolName: Schema.String,
+                  status: Schema.Literal("pass", "fail", "not_testable"),
+                  evidence: Schema.String,
+                  recordedAt: Schema.Number,
+                }),
+              ),
+              updatedAt: Schema.Number,
+            }),
+          ),
+        ),
       ),
     syncExplorerTree: (studioId, request) =>
       invoke("Failed to read Studio's instance tree", () =>
@@ -341,8 +432,17 @@ export const desktop: DesktopApi = {
     runPromise(desktopEffects.getExplorerNodeDetails(studioId, request)),
   editExplorerObject: (studioId, edit) =>
     runPromise(desktopEffects.editExplorerObject(studioId, edit)),
+  rollbackStudioExplorerEdit: (studioId, changeId) =>
+    runPromise(desktopEffects.rollbackStudioExplorerEdit(studioId, changeId)),
   rollbackStudioScriptChange: (studioId, changeId) =>
     runPromise(desktopEffects.rollbackStudioScriptChange(studioId, changeId)),
+  decideStudioAssetInsertion: (studioId, assetId, approved) =>
+    runPromise(desktopEffects.decideStudioAssetInsertion(studioId, assetId, approved)),
+  listPendingStudioScriptReviews: (studioId) =>
+    runPromise(desktopEffects.listPendingStudioScriptReviews(studioId)),
+  decideStudioScriptReview: (studioId, reviewId, approved) =>
+    runPromise(desktopEffects.decideStudioScriptReview(studioId, reviewId, approved)),
+  getStudioBuildPlan: (studioId) => runPromise(desktopEffects.getStudioBuildPlan(studioId)),
   getOpenCodeInfo: () => runPromise(desktopEffects.getOpenCodeInfo),
   getOpenCodeInstallFolder: () => runPromise(desktopEffects.getOpenCodeInstallFolder),
   getStudioMcpStatus: () => runPromise(desktopEffects.getStudioMcpStatus),

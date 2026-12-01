@@ -1,11 +1,19 @@
 import { Tabs as TabsPrimitive } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import {
+  type ProjectMemorySection,
   type ProjectMemory as ProjectMemoryState,
   useProjectMemory,
 } from "@/hooks/useProjectMemory";
 
-type MemorySection = "style" | "conventions" | "antiPatterns";
+type MemorySection =
+  | "style"
+  | "conventions"
+  | "architecture"
+  | "decisions"
+  | "constraints"
+  | "antiPatterns";
+type TextMemorySection = Exclude<MemorySection, "antiPatterns">;
 
 const SECTION_COPY: Record<MemorySection, { title: string; description: string }> = {
   style: {
@@ -16,6 +24,20 @@ const SECTION_COPY: Record<MemorySection, { title: string; description: string }
     title: "Coding Conventions",
     description: "Preferred Luau patterns, naming, and where scripts or instances belong.",
   },
+  architecture: {
+    title: "Architecture Map",
+    description:
+      "Confirmed systems, ownership, important scripts/modules, remotes, and their paths.",
+  },
+  decisions: {
+    title: "Design Decisions",
+    description: "Project decisions and the rationale that should persist between chats.",
+  },
+  constraints: {
+    title: "Known Constraints",
+    description:
+      "Known technical, gameplay, performance, compatibility, or production constraints.",
+  },
   antiPatterns: {
     title: "Anti-Patterns / Don't Do This",
     description: "Patterns, actions, or references the AI should avoid in this project.",
@@ -23,17 +45,56 @@ const SECTION_COPY: Record<MemorySection, { title: string; description: string }
 };
 
 function isMemorySection(value: string): value is MemorySection {
-  return value === "style" || value === "conventions" || value === "antiPatterns";
+  return (
+    value === "style" ||
+    value === "conventions" ||
+    value === "architecture" ||
+    value === "decisions" ||
+    value === "constraints" ||
+    value === "antiPatterns"
+  );
 }
 
 function sameMemory(left: ProjectMemoryState, right: ProjectMemoryState): boolean {
   return (
     left.gameStyleGuide === right.gameStyleGuide &&
     left.codingConventions === right.codingConventions &&
+    left.architectureMap === right.architectureMap &&
+    left.designDecisions === right.designDecisions &&
+    left.knownConstraints === right.knownConstraints &&
     left.antiPatterns.length === right.antiPatterns.length &&
-    left.antiPatterns.every((item, index) => item === right.antiPatterns[index])
+    left.antiPatterns.every((item, index) => item === right.antiPatterns[index]) &&
+    (Object.keys(left.freshness) as ProjectMemorySection[]).every(
+      (key) =>
+        left.freshness[key].source === right.freshness[key].source &&
+        left.freshness[key].verifiedAt === right.freshness[key].verifiedAt,
+    )
   );
 }
+
+const TEXT_FIELD_FOR_SECTION: Record<
+  TextMemorySection,
+  | "gameStyleGuide"
+  | "codingConventions"
+  | "architectureMap"
+  | "designDecisions"
+  | "knownConstraints"
+> = {
+  style: "gameStyleGuide",
+  conventions: "codingConventions",
+  architecture: "architectureMap",
+  decisions: "designDecisions",
+  constraints: "knownConstraints",
+};
+
+const FRESHNESS_FIELD_FOR_SECTION: Record<MemorySection, ProjectMemorySection> = {
+  style: "gameStyleGuide",
+  conventions: "codingConventions",
+  architecture: "architectureMap",
+  decisions: "designDecisions",
+  constraints: "knownConstraints",
+  antiPatterns: "antiPatterns",
+};
 
 export default function ProjectMemory() {
   const { projectName, projectId, projectKey, hasProject, memory, error, save } =
@@ -62,6 +123,9 @@ export default function ProjectMemory() {
   const currentDraft = draft.projectKey === projectKey ? draft.memory : memory;
   const isDirty = !sameMemory(currentDraft, memory);
   const section = SECTION_COPY[activeSection];
+  const textField = activeSection === "antiPatterns" ? null : TEXT_FIELD_FOR_SECTION[activeSection];
+  const freshnessField = FRESHNESS_FIELD_FOR_SECTION[activeSection];
+  const freshness = currentDraft.freshness[freshnessField];
   const textAreaClass =
     "mt-2 min-h-36 w-full resize-y rounded-md border bg-background px-3 py-2 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none";
 
@@ -74,6 +138,27 @@ export default function ProjectMemory() {
   function handleSave() {
     try {
       save(currentDraft);
+      setSaveError(null);
+      setSaved(true);
+    } catch (saveFailure) {
+      setSaved(false);
+      setSaveError(
+        saveFailure instanceof Error ? saveFailure.message : "Couldn't save project memory.",
+      );
+    }
+  }
+
+  function markSectionVerified() {
+    const updatedMemory: ProjectMemoryState = {
+      ...currentDraft,
+      freshness: {
+        ...currentDraft.freshness,
+        [freshnessField]: { ...freshness, verifiedAt: Date.now() },
+      },
+    };
+    try {
+      save(updatedMemory);
+      setDraft({ projectKey, memory: updatedMemory });
       setSaveError(null);
       setSaved(true);
     } catch (saveFailure) {
@@ -162,28 +247,26 @@ export default function ProjectMemory() {
             {section.description}
           </p>
 
-          {activeSection === "style" || activeSection === "conventions" ? (
+          {textField ? (
             <textarea
               aria-label={section.title}
               disabled={!hasProject}
               maxLength={10_000}
-              value={
-                activeSection === "style"
-                  ? currentDraft.gameStyleGuide
-                  : currentDraft.codingConventions
-              }
+              value={currentDraft[textField]}
               onChange={(event) => {
                 const value = event.target.value;
-                updateDraft((current) =>
-                  activeSection === "style"
-                    ? { ...current, gameStyleGuide: value }
-                    : { ...current, codingConventions: value },
-                );
+                updateDraft((current) => ({ ...current, [textField]: value }));
               }}
               placeholder={
                 activeSection === "style"
                   ? "e.g. Cozy low-poly island, warm lighting, readable silhouettes..."
-                  : "e.g. Put server logic in ServerScriptService and shared modules in ReplicatedStorage..."
+                  : activeSection === "conventions"
+                    ? "e.g. Put server logic in ServerScriptService and shared modules in ReplicatedStorage..."
+                    : activeSection === "architecture"
+                      ? "e.g. RoundService (ServerScriptService) owns round state; MatchState (ReplicatedStorage) is read-only client state; RoundUpdate is the server-to-client RemoteEvent..."
+                      : activeSection === "decisions"
+                        ? "e.g. Rounds are 3 minutes because..."
+                        : "e.g. Mobile-first; preserve current place paths; avoid more than..."
               }
               className={`${textAreaClass} disabled:cursor-not-allowed disabled:opacity-50`}
             />
@@ -249,6 +332,44 @@ export default function ProjectMemory() {
               </div>
             </div>
           )}
+          <div className="mt-4 border-t pt-3">
+            <label htmlFor="memory-source" className="text-xs font-medium text-foreground">
+              Source or evidence (optional)
+            </label>
+            <input
+              id="memory-source"
+              disabled={!hasProject}
+              maxLength={500}
+              value={freshness.source}
+              onChange={(event) => {
+                const source = event.target.value;
+                updateDraft((current) => ({
+                  ...current,
+                  freshness: {
+                    ...current.freshness,
+                    [freshnessField]: { ...current.freshness[freshnessField], source },
+                  },
+                }));
+              }}
+              placeholder="e.g. ServerScriptService/RoundService; checked in Studio"
+              className="mt-1 h-8 w-full rounded-md border bg-background px-2.5 text-sm placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none disabled:opacity-50"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">
+                {freshness.verifiedAt === null
+                  ? "Not checked against the current project"
+                  : `Last checked ${new Date(freshness.verifiedAt).toLocaleString()}`}
+              </span>
+              <button
+                type="button"
+                onClick={markSectionVerified}
+                disabled={!hasProject}
+                className="h-7 rounded-md border px-2.5 text-xs transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                I checked this against the current project
+              </button>
+            </div>
+          </div>
         </TabsPrimitive.Content>
       </TabsPrimitive.Root>
 

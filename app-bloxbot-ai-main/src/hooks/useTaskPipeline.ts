@@ -15,6 +15,11 @@ import {
 } from "@/lib/gameBlueprint";
 import { todosFromToolMetadata } from "@/lib/opencode/messages";
 import type { Part, Todo, ToolPart } from "@/lib/opencode/types";
+import {
+  type ProjectWorkflowRun,
+  readProjectWorkflowLedger,
+  recordProjectWorkflowRun,
+} from "@/lib/projectWorkflowLedger";
 import { qk } from "@/lib/queryKeys";
 import type { MessagesCache } from "@/lib/sseDispatch";
 import { useActiveSession } from "@/providers/ActiveSessionProvider";
@@ -57,6 +62,40 @@ export interface PipelineToolActivity {
   status: "pending" | "running";
 }
 
+export interface PipelineTestEvidence {
+  id: string;
+  toolName: string;
+  status: "pending" | "running" | "completed" | "failed";
+  startedAt: number;
+}
+
+export interface PipelineDocumentationReceipt {
+  id: string;
+  status: "pending" | "running" | "completed" | "failed";
+  url: string | null;
+  officialRobloxDocs: boolean;
+  excerpt: string;
+  startedAt: number;
+}
+
+export interface PipelineAssetProvenanceReceipt {
+  id: string;
+  action: "search" | "insert";
+  status: "pending" | "running" | "completed" | "failed";
+  assetId: string | null;
+  studioId: string | null;
+  licensingEvidenceReturned: boolean;
+  excerpt: string;
+  startedAt: number;
+}
+
+export interface PipelineAssetInsertionApproval {
+  id: string;
+  assetId: string | null;
+  studioId: string | null;
+  status: "pending" | "running";
+}
+
 export interface TaskPipeline {
   tasks: PipelineTask[];
   completed: number;
@@ -66,12 +105,18 @@ export interface TaskPipeline {
   activeTask: PipelineTask | null;
   activeTaskIndex: number;
   activeTool: PipelineToolActivity | null;
+  testEvidence: PipelineTestEvidence[];
+  documentationReceipts: PipelineDocumentationReceipt[];
+  assetProvenance: PipelineAssetProvenanceReceipt[];
+  assetInsertionApprovals: PipelineAssetInsertionApproval[];
   turnKey: string;
   blueprint: GameBlueprint | null;
   criterionValidations: PipelineCriterionValidation[];
   verificationSyncError?: string | null;
   verificationSyncing?: boolean;
   retryVerification?: () => void;
+  workflowRuns?: ProjectWorkflowRun[];
+  workflowError?: string | null;
 }
 
 const SAFETY_PATTERNS = {
@@ -113,6 +158,117 @@ function toolName(part: ToolPart): string {
 
 function baseName(tool: string): string {
   return tool.replace(/^mcp_[^_]+_/, "").toLowerCase();
+}
+
+function matchingToolName(tool: string, expected: string): boolean {
+  const name = tool.toLowerCase();
+  return name === expected || name.endsWith(`_${expected}`) || name.endsWith(`-${expected}`);
+}
+
+function stateStatus(part: ToolPart): "pending" | "running" | "completed" | "failed" {
+  if (part.state.status === "error") return "failed";
+  return part.state.status;
+}
+
+function partOutput(part: ToolPart): string {
+  if (part.state.status === "completed") return part.state.output;
+  if (part.state.status === "error") return part.state.error;
+  return "";
+}
+
+function shortExcerpt(value: string): string {
+  return value.replace(/\s+/g, " ").trim().slice(0, 600);
+}
+
+function reportedUrl(input: Record<string, unknown>): {
+  url: string | null;
+  officialRobloxDocs: boolean;
+} {
+  const rawUrl = [input.url, input.uri, input.source_url].find(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  if (!rawUrl) return { url: null, officialRobloxDocs: false };
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || url.username || url.password) {
+      return { url: rawUrl.slice(0, 2_048), officialRobloxDocs: false };
+    }
+    return {
+      url: url.href.slice(0, 2_048),
+      officialRobloxDocs:
+        url.hostname === "create.roblox.com" &&
+        (url.pathname === "/docs" || url.pathname.startsWith("/docs/")),
+    };
+  } catch {
+    return { url: rawUrl.slice(0, 2_048), officialRobloxDocs: false };
+  }
+}
+
+function inputAssetId(input: Record<string, unknown>): string | null {
+  const raw = input.asset_id ?? input.assetId ?? input.assetID ?? input.id;
+  const value = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : raw;
+  return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) ? value : null;
+}
+
+function productionEvidence(
+  parts: readonly Part[],
+  latestUserTimestamp: number,
+): {
+  documentationReceipts: PipelineDocumentationReceipt[];
+  assetProvenance: PipelineAssetProvenanceReceipt[];
+  assetInsertionApprovals: PipelineAssetInsertionApproval[];
+} {
+  const tools = parts.filter(asToolPart).filter((part) => partTime(part) >= latestUserTimestamp);
+  const documentationReceipts = tools
+    .filter((part) => matchingToolName(part.tool, "http_get"))
+    .map((part): PipelineDocumentationReceipt => {
+      const source = reportedUrl(part.state.input);
+      return {
+        id: part.callID,
+        status: stateStatus(part),
+        ...source,
+        excerpt: shortExcerpt(partOutput(part)),
+        startedAt: partTime(part),
+      };
+    });
+  const assetProvenance = tools
+    .filter(
+      (part) =>
+        matchingToolName(part.tool, "search_asset") || matchingToolName(part.tool, "insert_asset"),
+    )
+    .map((part): PipelineAssetProvenanceReceipt => {
+      const excerpt = shortExcerpt(partOutput(part));
+      const action = matchingToolName(part.tool, "search_asset") ? "search" : "insert";
+      return {
+        id: part.callID,
+        action,
+        status: stateStatus(part),
+        assetId: inputAssetId(part.state.input),
+        studioId:
+          typeof part.state.input.studio_id === "string" ? part.state.input.studio_id : null,
+        licensingEvidenceReturned: /\b(licen[cs]e|usage rights?|copyright|attribution)\b/i.test(
+          excerpt,
+        ),
+        excerpt,
+        startedAt: partTime(part),
+      };
+    });
+  const assetInsertionApprovals = tools
+    .filter(
+      (part) =>
+        matchingToolName(part.tool, "insert_asset") &&
+        (part.state.status === "pending" || part.state.status === "running"),
+    )
+    .map(
+      (part): PipelineAssetInsertionApproval => ({
+        id: part.callID,
+        assetId: inputAssetId(part.state.input),
+        studioId:
+          typeof part.state.input.studio_id === "string" ? part.state.input.studio_id : null,
+        status: part.state.status === "pending" ? "pending" : "running",
+      }),
+    );
+  return { documentationReceipts, assetProvenance, assetInsertionApprovals };
 }
 
 function assetPaths(input: Record<string, unknown>): string[] {
@@ -199,6 +355,42 @@ function todoUpdate(part: ToolPart): Todo[] | null {
   return todosFromToolMetadata(part.state.metadata);
 }
 
+const PLAYTEST_TOOL_NAMES = new Set([
+  "get_studio_state",
+  "start_stop_play",
+  "get_console_output",
+  "screen_capture",
+  "character_navigation",
+  "user_keyboard_input",
+  "user_mouse_input",
+]);
+
+function playtestEvidence(
+  parts: readonly Part[],
+  latestUserTimestamp: number,
+): PipelineTestEvidence[] {
+  return parts
+    .filter(asToolPart)
+    .filter(
+      (part) =>
+        PLAYTEST_TOOL_NAMES.has(baseName(part.tool)) && partTime(part) >= latestUserTimestamp,
+    )
+    .map(
+      (part): PipelineTestEvidence => ({
+        id: part.callID,
+        toolName: baseName(part.tool),
+        status:
+          part.state.status === "error"
+            ? "failed"
+            : part.state.status === "completed"
+              ? "completed"
+              : part.state.status,
+        startedAt: partTime(part),
+      }),
+    )
+    .sort((left, right) => left.startedAt - right.startedAt);
+}
+
 function mutableTaskId(todos: readonly Todo[]): string | null {
   const active = todos.find((todo) => todoStatus(todo.status) === "in-progress");
   return active ? taskIdentity(active.content, todos.indexOf(active)) : null;
@@ -225,10 +417,20 @@ export function createTaskPipeline(
   turnKey = String(latestUserTimestamp),
 ): TaskPipeline | null {
   const activeTool = currentTool(parts, latestUserTimestamp);
+  const evidence = playtestEvidence(parts, latestUserTimestamp);
+  const productionReceipts = productionEvidence(parts, latestUserTimestamp);
   const currentTodos = todos
     .map((todo, index) => ({ todo, index }))
     .filter(({ todo }) => todoStatus(todo.status) !== null);
-  if (currentTodos.length === 0 && !blueprint) return null;
+  if (
+    currentTodos.length === 0 &&
+    !blueprint &&
+    evidence.length === 0 &&
+    productionReceipts.documentationReceipts.length === 0 &&
+    productionReceipts.assetProvenance.length === 0
+  ) {
+    return null;
+  }
 
   const assetsByTask = new Map<string, Set<string>>();
   let observedTodos = [...todos];
@@ -358,6 +560,8 @@ export function createTaskPipeline(
     activeTask: selectedTask,
     activeTaskIndex: selectedTask ? selectedIndex : -1,
     activeTool,
+    testEvidence: evidence,
+    ...productionReceipts,
     turnKey,
     blueprint,
     criterionValidations,
@@ -435,7 +639,13 @@ function pipelineFromCache(
 
 export function useTaskPipeline(): TaskPipeline | null {
   const { activeSessionId } = useActiveSession();
-  const studioId = useStudioTargetOptional()?.selected?.key ?? "";
+  const selectedTarget = useStudioTargetOptional()?.selected ?? null;
+  const studioId = selectedTarget?.key ?? "";
+  const projectKey = selectedTarget?.placeId
+    ? `place:${selectedTarget.placeId}`
+    : selectedTarget
+      ? `studio:${selectedTarget.key}`
+      : null;
   const { tree, requestSync, verifyPath, forcedSyncId, syncError, syncing } = useExplorerTree();
   const { client, ready } = useOpenCodeClient();
   const queryClient = useQueryClient();
@@ -471,6 +681,12 @@ export function useTaskPipeline(): TaskPipeline | null {
       : null;
   const [freshVerificationKey, setFreshVerificationKey] = useState<string | null>(null);
   const pendingVerification = useRef<{ key: string; targetSyncId: number } | null>(null);
+  const [workflowSnapshot, setWorkflowSnapshot] = useState<{
+    projectKey: string | null;
+    runs: ProjectWorkflowRun[];
+    error: string | null;
+  }>({ projectKey: null, runs: [], error: null });
+  const [loadedWorkflowProject, setLoadedWorkflowProject] = useState<string | null>(null);
   const retryVerification = useCallback(() => requestSync({ force: true }), [requestSync]);
   useEffect(() => {
     if (!verificationToken || freshVerificationKey === verificationToken) return;
@@ -492,13 +708,114 @@ export function useTaskPipeline(): TaskPipeline | null {
     pendingVerification.current = null;
     setFreshVerificationKey(verificationToken);
   }, [forcedSyncId, verificationToken]);
-  if (!pipeline) return null;
   const verificationIsFresh = !verificationToken || freshVerificationKey === verificationToken;
-  const result = verificationIsFresh ? pipeline : holdPipelineForFreshVerification(pipeline);
+  const result = !pipeline
+    ? null
+    : verificationIsFresh
+      ? pipeline
+      : holdPipelineForFreshVerification(pipeline);
+
+  useEffect(() => {
+    if (!projectKey) {
+      setWorkflowSnapshot({ projectKey: null, runs: [], error: null });
+      setLoadedWorkflowProject(null);
+      return;
+    }
+    try {
+      const saved = readProjectWorkflowLedger(
+        window.localStorage.getItem(
+          `bloxbot-project-workflow:v1:${encodeURIComponent(projectKey)}`,
+        ),
+      );
+      setWorkflowSnapshot({ projectKey, runs: saved.runs, error: saved.error });
+    } catch (error) {
+      setWorkflowSnapshot({
+        projectKey,
+        runs: [],
+        error:
+          error instanceof Error
+            ? `Couldn't load saved workflow: ${error.message}`
+            : "Couldn't load saved workflow.",
+      });
+    }
+    setLoadedWorkflowProject(projectKey);
+  }, [projectKey]);
+
+  useEffect(() => {
+    if (
+      !projectKey ||
+      loadedWorkflowProject !== projectKey ||
+      workflowSnapshot.projectKey !== projectKey ||
+      workflowSnapshot.error ||
+      !result
+    ) {
+      return;
+    }
+    const hasWork =
+      result.tasks.length > 0 ||
+      result.testEvidence.length > 0 ||
+      result.documentationReceipts.length > 0 ||
+      result.assetProvenance.length > 0;
+    if (!hasWork) return;
+
+    const runData = {
+      id: `${projectKey}:${result.turnKey}`.slice(0, 200),
+      turnKey: result.turnKey,
+      tasks: result.tasks.map(({ id, title, status }) => ({ id, title, status })),
+      evidence: [
+        ...result.testEvidence.map((item) => ({
+          id: item.id,
+          label: `${item.toolName} test activity`,
+          status: item.status,
+        })),
+        ...result.documentationReceipts.map((item) => ({
+          id: item.id,
+          label: item.url ? `Documentation consulted: ${item.url}` : "Documentation lookup",
+          status: item.status,
+        })),
+        ...result.assetProvenance.map((item) => ({
+          id: item.id,
+          label: item.assetId ? `${item.action} asset ${item.assetId}` : `${item.action} asset`,
+          status: item.status,
+        })),
+      ],
+    };
+    const priorRun = workflowSnapshot.runs.find((run) => run.turnKey === result.turnKey);
+    if (
+      priorRun &&
+      JSON.stringify({ tasks: priorRun.tasks, evidence: priorRun.evidence }) ===
+        JSON.stringify({ tasks: runData.tasks, evidence: runData.evidence })
+    ) {
+      return;
+    }
+    try {
+      const runs = recordProjectWorkflowRun(workflowSnapshot.runs, {
+        ...runData,
+        updatedAt: Date.now(),
+      });
+      window.localStorage.setItem(
+        `bloxbot-project-workflow:v1:${encodeURIComponent(projectKey)}`,
+        JSON.stringify({ version: 1, runs }),
+      );
+      setWorkflowSnapshot({ projectKey, runs, error: null });
+    } catch (error) {
+      setWorkflowSnapshot({
+        ...workflowSnapshot,
+        error:
+          error instanceof Error
+            ? `Couldn't save workflow progress: ${error.message}`
+            : "Couldn't save workflow progress.",
+      });
+    }
+  }, [loadedWorkflowProject, projectKey, result, workflowSnapshot]);
+
+  if (!result) return null;
   return {
     ...result,
     verificationSyncError: verificationIsFresh ? null : syncError,
     verificationSyncing: syncing,
     retryVerification,
+    workflowRuns: workflowSnapshot.projectKey === projectKey ? workflowSnapshot.runs : [],
+    workflowError: workflowSnapshot.projectKey === projectKey ? workflowSnapshot.error : null,
   };
 }

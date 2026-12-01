@@ -15,6 +15,7 @@ function toolPart(
   input: Record<string, unknown> = {},
   time = 110,
   metadata: Record<string, unknown> = {},
+  output = "ok",
 ): ToolPart {
   return {
     id: `${name}-${time}`,
@@ -28,7 +29,7 @@ function toolPart(
         ? {
             status,
             input,
-            output: "ok",
+            output,
             title: name,
             metadata,
             time: { start: time, end: time + 1 },
@@ -101,6 +102,67 @@ describe("createTaskPipeline", () => {
     expect(createTaskPipeline(todos, parts, 100)?.activeTool).toMatchObject({
       name: "running_action",
       status: "running",
+    });
+  });
+
+  it("keeps actual Studio test-tool calls visible without treating them as passed tests", () => {
+    const evidence = toolPart("screen_capture", "completed", { studio_id: "studio-1" }, 120);
+    const pipeline = createTaskPipeline([], [evidence], 100);
+
+    expect(pipeline).toMatchObject({
+      tasks: [],
+      testEvidence: [
+        {
+          toolName: "screen_capture",
+          status: "completed",
+          startedAt: 120,
+        },
+      ],
+    });
+  });
+
+  it("records official-doc receipts and asset provenance without inferring license approval", () => {
+    const docs = toolPart(
+      "http_get",
+      "completed",
+      { url: "https://create.roblox.com/docs/reference/engine/classes/DataStoreService" },
+      120,
+      {},
+      "DataStoreService reference excerpt",
+    );
+    const search = toolPart(
+      "search_asset",
+      "completed",
+      { keyword: "castle" },
+      121,
+      {},
+      "id=123 name=Castle creator=Builder license not listed",
+    );
+    const insertion = toolPart(
+      "insert_asset",
+      "running",
+      { studio_id: "studio-1", asset_id: 123 },
+      122,
+    );
+    const pipeline = createTaskPipeline([], [docs, search, insertion], 100);
+
+    expect(pipeline).toMatchObject({
+      documentationReceipts: [
+        {
+          officialRobloxDocs: true,
+          url: "https://create.roblox.com/docs/reference/engine/classes/DataStoreService",
+          excerpt: "DataStoreService reference excerpt",
+        },
+      ],
+      assetProvenance: [
+        {
+          action: "search",
+          licensingEvidenceReturned: true,
+          excerpt: expect.stringContaining("123"),
+        },
+        { action: "insert", assetId: "123", status: "running" },
+      ],
+      assetInsertionApprovals: [{ assetId: "123", studioId: "studio-1", status: "running" }],
     });
   });
 

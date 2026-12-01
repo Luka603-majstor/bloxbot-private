@@ -74,8 +74,17 @@ const api: DesktopApi = {
     ipcRenderer.invoke(channels.getExplorerNodeDetails, studioId, request),
   editExplorerObject: (studioId, edit) =>
     ipcRenderer.invoke(channels.editExplorerObject, studioId, edit),
+  rollbackStudioExplorerEdit: (studioId, changeId) =>
+    ipcRenderer.invoke(channels.rollbackStudioExplorerEdit, studioId, changeId),
   rollbackStudioScriptChange: (studioId, changeId) =>
     ipcRenderer.invoke(channels.rollbackStudioScriptChange, studioId, changeId),
+  decideStudioAssetInsertion: (studioId, assetId, approved) =>
+    ipcRenderer.invoke(channels.decideStudioAssetInsertion, studioId, assetId, approved),
+  listPendingStudioScriptReviews: (studioId) =>
+    ipcRenderer.invoke(channels.listPendingStudioScriptReviews, studioId),
+  decideStudioScriptReview: (studioId, reviewId, approved) =>
+    ipcRenderer.invoke(channels.decideStudioScriptReview, studioId, reviewId, approved),
+  getStudioBuildPlan: (studioId) => ipcRenderer.invoke(channels.getStudioBuildPlan, studioId),
   discoverStudioTargets: () => ipcRenderer.invoke(channels.discoverStudioTargets),
   selectStudioTarget: (targetKey) => ipcRenderer.invoke(channels.selectStudioTarget, targetKey),
   onMainError: (listener) => {

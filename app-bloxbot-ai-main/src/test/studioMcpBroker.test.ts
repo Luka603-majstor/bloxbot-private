@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -33,6 +33,15 @@ import {
   ASSET_SCRIPT_INSPECTION_TOOL_NAME,
   MODEL_GEOMETRY_VALIDATION_TOOL_NAME,
 } from "../../electron/visual-engine/Advanced3DModelingTool";
+import { LUAU_DIAGNOSTICS_TOOL_NAME } from "../../electron/visual-engine/LuauDiagnostics";
+import { LUAU_IMPACT_ANALYSIS_TOOL_NAME } from "../../electron/visual-engine/LuauImpactAnalyzer";
+import {
+  PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+  RECORD_BUILD_PLAN_TOOL_NAME,
+  RUN_BUILD_CHECK_TOOL_NAME,
+  runBuildCheckTool,
+  UPDATE_BUILD_TASK_TOOL_NAME,
+} from "../../electron/visual-engine/ProductionWorkflowTools";
 import { VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME } from "../../electron/visual-engine/VisualGameProductionWorkflow";
 import { VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME } from "../../electron/visual-engine/VisualPerformanceAnalyzer";
 import { VISUAL_PRODUCTION_PLANNING_TOOL_NAME } from "../../electron/visual-engine/VisualProductionPlanner";
@@ -40,6 +49,14 @@ import { VISUAL_SCENE_PLANNING_TOOL_NAME } from "../../electron/visual-engine/Vi
 import { describeError } from "../lib/errorReporting";
 
 const tools: Tool[] = [
+  {
+    name: "script_read",
+    description: "Read a live script",
+    inputSchema: {
+      type: "object",
+      properties: { studio_id: { type: "string" }, script_path: { type: "string" } },
+    },
+  },
   {
     name: "list_roblox_studios",
     description: "List connected Roblox Studio instances",
@@ -74,7 +91,7 @@ const rollbackTools: Tool[] = [
 function fakeUpstream(overrides: Partial<StudioMcpUpstream> = {}): StudioMcpUpstream {
   return {
     listTools: vi.fn().mockResolvedValue({ tools }),
-    callTool: vi.fn().mockImplementation(async (name: string) =>
+    callTool: vi.fn().mockImplementation(async (name: string, args?: Record<string, unknown>) =>
       name === "list_roblox_studios"
         ? {
             content: [
@@ -90,7 +107,19 @@ function fakeUpstream(overrides: Partial<StudioMcpUpstream> = {}): StudioMcpUpst
               },
             ],
           }
-        : { content: [{ type: "text", text: "ok" }] },
+        : name === "script_read"
+          ? {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    args?.script_path === "ReplicatedStorage.Config"
+                      ? "return {}"
+                      : "local Config = require(script.Parent.Parent.ReplicatedStorage.Config)",
+                },
+              ],
+            }
+          : { content: [{ type: "text", text: "ok" }] },
     ),
     onToolsChanged: vi.fn(),
     close: vi.fn().mockResolvedValue(undefined),
@@ -134,9 +163,16 @@ describe("Studio MCP broker", () => {
         expect.objectContaining({ name: ADVANCED_3D_MODELING_TOOL_NAME }),
         expect.objectContaining({ name: MODEL_GEOMETRY_VALIDATION_TOOL_NAME }),
         expect.objectContaining({ name: ASSET_SCRIPT_INSPECTION_TOOL_NAME }),
+        expect.objectContaining({ name: LUAU_IMPACT_ANALYSIS_TOOL_NAME }),
+        expect.objectContaining({ name: LUAU_DIAGNOSTICS_TOOL_NAME }),
+        expect.objectContaining({ name: RECORD_BUILD_PLAN_TOOL_NAME }),
+        expect.objectContaining({ name: UPDATE_BUILD_TASK_TOOL_NAME }),
+        runBuildCheckTool,
+        expect.objectContaining({ name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME }),
         expect.objectContaining({ name: VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME }),
       ],
     });
+
     await expect(
       client.callTool({
         name: "inspect_place",
@@ -208,6 +244,45 @@ describe("Studio MCP broker", () => {
       certifiedSafe: false,
     });
 
+    const impactResult = await client.callTool({
+      name: LUAU_IMPACT_ANALYSIS_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-a",
+        scripts: [{ path: "ReplicatedStorage.Config" }, { path: "ServerScriptService.Main" }],
+        focus_paths: ["ReplicatedStorage.Config"],
+      },
+    });
+    expect(impactResult.isError).not.toBe(true);
+    const impactReport = impactResult.content.find((part) => part.type === "text");
+    expect(impactReport?.type).toBe("text");
+    if (impactReport?.type !== "text") throw new Error("The Luau impact tool returned no report.");
+    expect(JSON.parse(impactReport.text)).toMatchObject({
+      analysisType: "bounded_static_candidate_analysis",
+      focus: [
+        {
+          path: "ReplicatedStorage.Config",
+          candidateConsumers: [expect.objectContaining({ path: "ServerScriptService.Main" })],
+        },
+      ],
+    });
+    expect(upstream.callTool).toHaveBeenCalledWith("script_read", {
+      studio_id: "studio-a",
+      script_path: "ReplicatedStorage.Config",
+    });
+    const untrustedImpactSource = await client.callTool({
+      name: LUAU_IMPACT_ANALYSIS_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-a",
+        scripts: [{ path: "ReplicatedStorage.Config", source: "return 'untrusted'" }],
+      },
+    });
+    expect(untrustedImpactSource.isError).toBe(true);
+    expect(upstream.callTool).not.toHaveBeenCalledWith("script_read", {
+      studio_id: "studio-a",
+      script_path: "ReplicatedStorage.Config",
+      source: "return 'untrusted'",
+    });
+
     const performanceResult = await client.callTool({
       name: VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
       arguments: { studio_id: "studio-a" },
@@ -241,6 +316,72 @@ describe("Studio MCP broker", () => {
     expect(planned.plan.vfx).not.toBeNull();
     expect(planned.plan.audio).not.toBeNull();
     expect(planned.plan.ui).not.toBeNull();
+  });
+
+  it("allows explicit Explorer UI edits through the broker while blocking raw Edit-mode tool calls", async () => {
+    const executeTool: Tool = {
+      name: "execute_luau",
+      description: "Execute Luau",
+      inputSchema: {
+        type: "object",
+        properties: {
+          studio_id: { type: "string" },
+          datamodel_type: { type: "string" },
+          code: { type: "string" },
+        },
+        required: ["studio_id", "datamodel_type", "code"],
+      },
+    };
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: [...tools, executeTool] }),
+      callTool: vi.fn(async (name: string) =>
+        name === "list_roblox_studios"
+          ? {
+              content: [
+                { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-a" }] }) },
+              ],
+            }
+          : name === "execute_luau"
+            ? {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({ name: "Door", undoSnapshot: null }),
+                  },
+                ],
+              }
+            : { content: [{ type: "text", text: "ok" }] },
+      ),
+    });
+    const broker = await startStudioMcpBroker(upstream);
+    cleanups.push(() => broker.close());
+
+    await expect(
+      Effect.runPromise(
+        broker.editExplorerObject("studio-a", {
+          action: "rename",
+          name: "Door",
+          path: "game.Workspace.Part",
+          className: "Part",
+        }),
+      ),
+    ).resolves.toMatchObject({ name: "Door" });
+    const userEditCall = vi
+      .mocked(upstream.callTool)
+      .mock.calls.find(([name]) => name === "execute_luau");
+    expect(userEditCall?.[1]).toMatchObject({ datamodel_type: "Edit" });
+
+    const blocked = await Effect.runPromise(
+      broker.callTool("execute_luau", {
+        studio_id: "studio-a",
+        datamodel_type: "Edit",
+        code: 'workspace.Part.Name = "Door"',
+      }),
+    );
+    expect(blocked.isError).toBe(true);
+    expect(
+      vi.mocked(upstream.callTool).mock.calls.filter(([name]) => name === "execute_luau"),
+    ).toHaveLength(1);
   });
 
   it("offers a bounded local Blender workflow without a Studio connection", async () => {
@@ -283,6 +424,12 @@ describe("Studio MCP broker", () => {
       ADVANCED_3D_MODELING_TOOL_NAME,
       MODEL_GEOMETRY_VALIDATION_TOOL_NAME,
       ASSET_SCRIPT_INSPECTION_TOOL_NAME,
+      LUAU_IMPACT_ANALYSIS_TOOL_NAME,
+      LUAU_DIAGNOSTICS_TOOL_NAME,
+      RECORD_BUILD_PLAN_TOOL_NAME,
+      UPDATE_BUILD_TASK_TOOL_NAME,
+      RUN_BUILD_CHECK_TOOL_NAME,
+      PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
       VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
       "bloxbot_generate_blender_asset",
       "bloxbot_get_blender_asset_task",
@@ -795,6 +942,12 @@ describe("Studio MCP startup (#106)", () => {
         expect.objectContaining({ name: ADVANCED_3D_MODELING_TOOL_NAME }),
         expect.objectContaining({ name: MODEL_GEOMETRY_VALIDATION_TOOL_NAME }),
         expect.objectContaining({ name: ASSET_SCRIPT_INSPECTION_TOOL_NAME }),
+        expect.objectContaining({ name: LUAU_IMPACT_ANALYSIS_TOOL_NAME }),
+        expect.objectContaining({ name: LUAU_DIAGNOSTICS_TOOL_NAME }),
+        expect.objectContaining({ name: RECORD_BUILD_PLAN_TOOL_NAME }),
+        expect.objectContaining({ name: UPDATE_BUILD_TASK_TOOL_NAME }),
+        runBuildCheckTool,
+        expect.objectContaining({ name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME }),
         expect.objectContaining({ name: VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME }),
       ],
     });
@@ -827,7 +980,7 @@ describe("Studio MCP startup (#106)", () => {
     expect(connection.serverGeneration()).toBe(3);
   });
 
-  it("captures script source around multi_edit and restores only while the post-edit source is current", async () => {
+  it("captures an approved script preview and restores only while the post-edit source is current", async () => {
     let source = "print('before')";
     const calls: string[] = [];
     const upstream = fakeUpstream({
@@ -842,14 +995,17 @@ describe("Studio MCP startup (#106)", () => {
           };
         }
         if (name === "script_read") return { content: [{ type: "text", text: source }] };
-        if (name === "multi_edit") {
-          source = "print('after')";
-          return { content: [{ type: "text", text: "Updated" }] };
-        }
         if (name === "execute_luau") {
           const code = String(args.code);
-          if (!code.includes("print('after')")) {
-            return { content: [{ type: "text", text: "unexpected rollback code" }], isError: true };
+          if (code.includes('return "Script source updated"')) {
+            if (source !== "print('before')") {
+              return {
+                content: [{ type: "text", text: "Script changed after review" }],
+                isError: true,
+              };
+            }
+            source = "print('after')";
+            return { content: [{ type: "text", text: "Script source updated" }] };
           }
           if (source !== "print('after')") {
             return {
@@ -865,13 +1021,37 @@ describe("Studio MCP startup (#106)", () => {
     });
     const broker = await startStudioMcpBroker(upstream);
     cleanups.push(() => broker.close());
-
-    const result = await Effect.runPromise(
-      broker.callTool("multi_edit", {
+    const client = await connect(broker.info);
+    await client.callTool({
+      name: RECORD_BUILD_PLAN_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "place:1",
+        tasks: [{ id: "edit", title: "Edit the script" }],
+        required_checks: ["playtest"],
+      },
+    });
+    await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "edit", status: "in_progress" },
+    });
+    const pendingEdit = client.callTool({
+      name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+      arguments: {
         studio_id: "studio-1",
         script_path: "game.Workspace.Script",
-      }),
-    );
+        new_source: "print('after')",
+      },
+    });
+    let review: Awaited<ReturnType<typeof broker.listPendingScriptReviews>>[number] | undefined;
+    for (let attempt = 0; attempt < 30 && !review; attempt += 1) {
+      review = (await Effect.runPromise(broker.listPendingScriptReviews("studio-1")))[0];
+      if (!review) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!review) throw new Error("Script review was not queued.");
+    await Effect.runPromise(broker.decideScriptChangeReview("studio-1", review.id, true));
+
+    const result = await pendingEdit;
     const metadata = result._meta?.bloxbotTimeline;
     expect(metadata).toMatchObject({
       action: "modified",
@@ -887,20 +1067,201 @@ describe("Studio MCP startup (#106)", () => {
     expect(source).toBe("print('before')");
     expect(calls).toEqual([
       "script_read",
-      "multi_edit",
+      "script_read",
+      "execute_luau",
       "script_read",
       "execute_luau",
       "script_read",
     ]);
     const executionCall = vi
       .mocked(upstream.callTool)
-      .mock.calls.find(([name]) => name === "execute_luau");
+      .mock.calls.find(
+        ([name, args]) =>
+          name === "execute_luau" && String(args.code).includes("Rollback path is ambiguous"),
+      );
     expect(executionCall?.[1]).toMatchObject({ datamodel_type: "Edit" });
     expect(String(executionCall?.[1].code)).toContain("Rollback path is ambiguous");
     expect(String(executionCall?.[1].code)).toContain("target.Source ~=");
   });
 
   it("refuses a rollback if Studio's script source changed after the edit", async () => {
+    let source = "print('before')";
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
+      callTool: vi.fn(async (name, args) => {
+        if (name === "list_roblox_studios") {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
+            ],
+          };
+        }
+        if (name === "script_read") return { content: [{ type: "text", text: source }] };
+        if (name === "execute_luau") {
+          if (String(args.code).includes('return "Script source updated"')) {
+            source = "print('after')";
+            return { content: [{ type: "text", text: "Script source updated" }] };
+          }
+          return {
+            content: [{ type: "text", text: "Script changed since this timeline step" }],
+            isError: true,
+          };
+        }
+        return { content: [{ type: "text", text: "unexpected tool" }], isError: true };
+      }),
+    });
+    const broker = await startStudioMcpBroker(upstream);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+    await client.callTool({
+      name: RECORD_BUILD_PLAN_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "place:1",
+        tasks: [{ id: "edit", title: "Edit the script" }],
+        required_checks: ["rollback_check"],
+      },
+    });
+    await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "edit", status: "in_progress" },
+    });
+    const pendingEdit = client.callTool({
+      name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        script_path: "game.Workspace.Script",
+        new_source: "print('after')",
+      },
+    });
+    let review: Awaited<ReturnType<typeof broker.listPendingScriptReviews>>[number] | undefined;
+    for (let attempt = 0; attempt < 30 && !review; attempt += 1) {
+      review = (await Effect.runPromise(broker.listPendingScriptReviews("studio-1")))[0];
+      if (!review) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!review) throw new Error("Script review was not queued.");
+    await Effect.runPromise(broker.decideScriptChangeReview("studio-1", review.id, true));
+    const result = await pendingEdit;
+    const metadata = result._meta?.bloxbotTimeline;
+    const changeId =
+      metadata !== null && typeof metadata === "object" && "id" in metadata ? metadata.id : null;
+    if (typeof changeId !== "string") throw new Error("No rollback ID was returned");
+    source = "print('changed elsewhere')";
+
+    await expect(
+      Effect.runPromise(broker.rollbackScriptChange("studio-1", changeId)),
+    ).rejects.toThrow("Script changed since this timeline step");
+    expect(source).toBe("print('changed elsewhere')");
+  });
+
+  it("persists build plans and gates script edits on an approved diff", async () => {
+    let source = "print('before')";
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
+      callTool: vi.fn(async (name, args) => {
+        if (name === "list_roblox_studios") {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
+            ],
+          };
+        }
+        if (name === "script_read") return { content: [{ type: "text", text: source }] };
+        if (name === "execute_luau") {
+          expect(args.datamodel_type).toBe("Edit");
+          expect(String(args.code)).toContain("if target.Source ~= ");
+          source = "print('after')";
+          return { content: [{ type: "text", text: "Script source updated" }] };
+        }
+        return { isError: true, content: [{ type: "text", text: "Unexpected tool call" }] };
+      }),
+    });
+
+    const workspace = await mkdtemp(join(tmpdir(), "bloxbot-workflow-plan-"));
+    cleanups.push(() => rm(workspace, { recursive: true, force: true }));
+    const workflowFilePath = join(workspace, "plans.json");
+    const broker = await startStudioMcpBroker(upstream, undefined, undefined, workflowFilePath);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+
+    const blocked = await client.callTool({
+      name: "multi_edit",
+      arguments: { studio_id: "studio-1", script_path: "game.Workspace.Script" },
+    });
+    expect(blocked.isError).toBe(true);
+    expect(upstream.callTool).not.toHaveBeenCalledWith("multi_edit", expect.anything());
+
+    const plan = await client.callTool({
+      name: "bloxbot_record_build_plan",
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "place:123",
+        tasks: [{ id: "inspect", title: "Inspect the live script" }],
+        required_checks: ["playtest"],
+      },
+    });
+    expect(plan.isError).not.toBe(true);
+    const persistedPlans = JSON.parse(await readFile(workflowFilePath, "utf8")) as Array<{
+      studioId: string;
+      projectKey: string;
+    }>;
+    expect(persistedPlans).toEqual([
+      expect.objectContaining({ studioId: "studio-1", projectKey: "place:123" }),
+    ]);
+    const updatedTask = await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "inspect", status: "in_progress" },
+    });
+    expect(updatedTask.isError).not.toBe(true);
+    const updatedPlans = JSON.parse(await readFile(workflowFilePath, "utf8")) as Array<{
+      tasks: Array<{ id: string; status: string }>;
+    }>;
+    expect(updatedPlans[0]?.tasks[0]).toEqual({
+      id: "inspect",
+      title: "Inspect the live script",
+      status: "in_progress",
+    });
+
+    const pendingEdit = client.callTool({
+      name: "bloxbot_preview_script_change",
+      arguments: {
+        studio_id: "studio-1",
+        script_path: "game.Workspace.Script",
+        new_source: "print('after')",
+        summary: "Update the script",
+      },
+    });
+    let review: Awaited<ReturnType<typeof broker.listPendingScriptReviews>>[number] | undefined;
+    for (let attempt = 0; attempt < 30 && !review; attempt += 1) {
+      review = (await Effect.runPromise(broker.listPendingScriptReviews("studio-1")))[0];
+      if (!review) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(review).toMatchObject({
+      path: "game.Workspace.Script",
+      summary: "Update the script",
+      diff: expect.stringContaining("-print('before')"),
+    });
+    if (!review) throw new Error("Script review was not queued.");
+    await Effect.runPromise(broker.decideScriptChangeReview("studio-1", review.id, true));
+
+    const result = await pendingEdit;
+    expect(result.isError).not.toBe(true);
+    expect(source).toBe("print('after')");
+    expect(result.content).toContainEqual(
+      expect.objectContaining({
+        type: "text",
+        text: expect.stringContaining("applied_and_verified"),
+      }),
+    );
+    expect(result._meta?.bloxbotReview).toMatchObject({
+      type: "script_change",
+      studioId: "studio-1",
+      path: "game.Workspace.Script",
+      decision: "approved",
+    });
+  });
+
+  it("invalidates previously passing checks before an approved script write", async () => {
     let source = "print('before')";
     const upstream = fakeUpstream({
       listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
@@ -913,37 +1274,302 @@ describe("Studio MCP startup (#106)", () => {
           };
         }
         if (name === "script_read") return { content: [{ type: "text", text: source }] };
-        if (name === "multi_edit") {
-          source = "print('after')";
-          return { content: [{ type: "text", text: "Updated" }] };
-        }
         if (name === "execute_luau") {
-          return {
-            content: [{ type: "text", text: "Script changed since this timeline step" }],
-            isError: true,
-          };
+          source = "print('after')";
+          return { content: [{ type: "text", text: "Script source updated" }] };
         }
-        return { content: [{ type: "text", text: "unexpected tool" }], isError: true };
+        return { isError: true, content: [{ type: "text", text: "Unexpected tool call" }] };
       }),
+    });
+    const workspace = await mkdtemp(join(tmpdir(), "bloxbot-stale-check-"));
+    cleanups.push(() => rm(workspace, { recursive: true, force: true }));
+    const workflowFilePath = join(workspace, "plans.json");
+    await writeFile(
+      workflowFilePath,
+      JSON.stringify([
+        {
+          studioId: "studio-1",
+          projectKey: "place:1",
+          tasks: [
+            { id: "inspect", title: "Inspect the script", status: "completed" },
+            { id: "edit", title: "Apply the approved edit", status: "in_progress" },
+          ],
+          requiredChecks: ["lint"],
+          checkResults: [
+            {
+              checkId: "lint",
+              toolName: LUAU_DIAGNOSTICS_TOOL_NAME,
+              status: "pass",
+              evidence: "Clean result from before the edit.",
+              recordedAt: 1,
+            },
+          ],
+          updatedAt: 1,
+        },
+      ]),
+    );
+    const broker = await startStudioMcpBroker(upstream, undefined, undefined, workflowFilePath);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+    const pendingEdit = client.callTool({
+      name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        script_path: "game.Workspace.Script",
+        new_source: "print('after')",
+      },
+    });
+    let review: Awaited<ReturnType<typeof broker.listPendingScriptReviews>>[number] | undefined;
+    for (let attempt = 0; attempt < 30 && !review; attempt += 1) {
+      review = (await Effect.runPromise(broker.listPendingScriptReviews("studio-1")))[0];
+      if (!review) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!review) throw new Error("Script review was not queued.");
+    await Effect.runPromise(broker.decideScriptChangeReview("studio-1", review.id, true));
+    expect((await pendingEdit).isError).not.toBe(true);
+
+    const plan = await Effect.runPromise(broker.getBuildPlan("studio-1"));
+    expect(plan?.checkResults).toEqual([]);
+    expect(plan?.tasks[1]).toMatchObject({ id: "edit", status: "in_progress" });
+    expect(JSON.parse(await readFile(workflowFilePath, "utf8"))).toMatchObject([
+      {
+        checkResults: [],
+        tasks: [
+          { id: "inspect", status: "completed" },
+          { id: "edit", status: "in_progress" },
+        ],
+      },
+    ]);
+  });
+
+  it("records check outcomes from actual tool results and blocks the final task on unverified output", async () => {
+    const consoleTool: Tool = {
+      name: "get_console_output",
+      description: "Read output",
+      inputSchema: { type: "object", properties: { studio_id: { type: "string" } } },
+    };
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: [...tools, consoleTool] }),
+      callTool: vi.fn(async (name: string) =>
+        name === "get_console_output"
+          ? { content: [{ type: "text", text: JSON.stringify({ status: "pass" }) }] }
+          : name === "list_roblox_studios"
+            ? {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }),
+                  },
+                ],
+              }
+            : { content: [{ type: "text", text: "ok" }] },
+      ),
     });
     const broker = await startStudioMcpBroker(upstream);
     cleanups.push(() => broker.close());
-    const result = await Effect.runPromise(
-      broker.callTool("multi_edit", {
-        studio_id: "studio-1",
-        script_path: "game.Workspace.Script",
-      }),
-    );
-    const metadata = result._meta?.bloxbotTimeline;
-    const changeId =
-      metadata !== null && typeof metadata === "object" && "id" in metadata ? metadata.id : null;
-    if (typeof changeId !== "string") throw new Error("No rollback ID was returned");
-    source = "print('changed elsewhere')";
+    const client = await connect(broker.info);
 
+    await client.callTool({
+      name: RECORD_BUILD_PLAN_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "place:1",
+        tasks: [{ id: "final", title: "Verify and report" }],
+        required_checks: ["playtest", "Roblox Luau"],
+      },
+    });
+    await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "final", status: "in_progress" },
+    });
+    const result = await client.callTool({
+      name: RUN_BUILD_CHECK_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        check_id: "playtest",
+        tool_name: "get_console_output",
+        tool_arguments: { studio_id: "studio-1" },
+      },
+    });
+    const resultText = result.content?.find((part) => part.type === "text");
+    expect(resultText?.type === "text" ? JSON.parse(resultText.text) : null).toMatchObject({
+      status: "not_testable",
+    });
+    const luauCheck = await client.callTool({
+      name: RUN_BUILD_CHECK_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        check_id: "Roblox Luau",
+        tool_name: LUAU_DIAGNOSTICS_TOOL_NAME,
+        tool_arguments: {
+          scripts: [{ path: "game.ServerScriptService.Main", source: "return true" }],
+          definitions: [{ package: "roblox", source: "declare namespace Roblox {}" }],
+        },
+      },
+    });
+    const luauCheckText = luauCheck.content?.find((part) => part.type === "text");
+    expect(luauCheckText?.type === "text" ? JSON.parse(luauCheckText.text) : null).toMatchObject({
+      status: "not_testable",
+    });
+
+    const plan = await Effect.runPromise(broker.getBuildPlan("studio-1"));
+    expect(plan?.checkResults).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          checkId: "playtest",
+          toolName: "get_console_output",
+          status: "not_testable",
+        }),
+        expect.objectContaining({
+          checkId: "Roblox Luau",
+          toolName: LUAU_DIAGNOSTICS_TOOL_NAME,
+          status: "not_testable",
+        }),
+      ]),
+    );
+    const blockedCompletion = await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "final", status: "completed" },
+    });
+    expect(blockedCompletion.isError).toBe(true);
+    expect(upstream.callTool).toHaveBeenCalledWith("get_console_output", { studio_id: "studio-1" });
+  });
+
+  it("holds asset insertion until the exact Studio and asset ID receive a user decision", async () => {
+    const insertTool: Tool = {
+      name: "insert_asset",
+      description: "Insert asset",
+      inputSchema: {
+        type: "object",
+        properties: {
+          studio_id: { type: "string" },
+          asset_id: { type: "string", pattern: "^[1-9][0-9]*$" },
+        },
+        required: ["studio_id", "asset_id"],
+        additionalProperties: false,
+      },
+    };
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: [...tools, insertTool] }),
+      callTool: vi.fn().mockImplementation(async (name: string) =>
+        name === "list_roblox_studios"
+          ? {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ studios: [{ studio_id: "studio-a" }] }),
+                },
+              ],
+            }
+          : { content: [{ type: "text", text: "Inserted" }] },
+      ),
+    });
+    const workspace = await mkdtemp(join(tmpdir(), "bloxbot-asset-checks-"));
+    cleanups.push(() => rm(workspace, { recursive: true, force: true }));
+    const workflowFilePath = join(workspace, "plans.json");
+    await writeFile(
+      workflowFilePath,
+      JSON.stringify([
+        {
+          studioId: "studio-a",
+          projectKey: "asset-review",
+          tasks: [{ id: "insert", title: "Review and insert the asset", status: "in_progress" }],
+          requiredChecks: ["asset-inspection"],
+          checkResults: [
+            {
+              checkId: "asset-inspection",
+              toolName: "bloxbot_check_luau",
+              status: "pass",
+              evidence: "Pass from before insertion",
+              recordedAt: 1,
+            },
+          ],
+          updatedAt: 1,
+        },
+      ]),
+    );
+    const broker = await startStudioMcpBroker(upstream, undefined, undefined, workflowFilePath);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+    const input = { studio_id: "studio-a", asset_id: "123" };
+    const insertion = client.callTool({ name: "insert_asset", arguments: input });
+
+    await vi.waitFor(async () => {
+      const activity = await Effect.runPromise(broker.toolActivity);
+      expect(
+        activity.some((call) => call.name === "insert_asset" && call.finishedAt === null),
+      ).toBe(true);
+    });
+    expect(upstream.callTool).not.toHaveBeenCalledWith("insert_asset", input);
+    await Effect.runPromise(broker.decideAssetInsertion("studio-a", "123", true));
+    await expect(insertion).resolves.toMatchObject({
+      content: expect.arrayContaining([{ type: "text", text: "Inserted" }]),
+      _meta: {
+        bloxbotReview: {
+          type: "asset_insertion",
+          studioId: "studio-a",
+          assetId: "123",
+          decision: "approved",
+        },
+      },
+    });
+    expect(upstream.callTool).toHaveBeenCalledWith("insert_asset", input);
+    const plan = await Effect.runPromise(broker.getBuildPlan("studio-a"));
+    expect(plan?.checkResults).toEqual([]);
+  });
+
+  it("does not execute asset insertion after review is declined or mismatched", async () => {
+    const insertTool: Tool = {
+      name: "insert_asset",
+      description: "Insert asset",
+      inputSchema: {
+        type: "object",
+        properties: {
+          studio_id: { type: "string" },
+          asset_id: { type: "string" },
+        },
+        required: ["studio_id", "asset_id"],
+      },
+    };
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: [...tools, insertTool] }),
+    });
+    const broker = await startStudioMcpBroker(upstream);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+    await client.callTool({
+      name: RECORD_BUILD_PLAN_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "asset-review",
+        tasks: [{ id: "insert", title: "Review and insert the asset" }],
+        required_checks: ["asset-inspection"],
+      },
+    });
+    await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "insert", status: "in_progress" },
+    });
+    const input = { studio_id: "studio-1", asset_id: "987" };
+    const insertion = client.callTool({ name: "insert_asset", arguments: input });
+
+    await vi.waitFor(async () => {
+      const activity = await Effect.runPromise(broker.toolActivity);
+      expect(
+        activity.some((call) => call.name === "insert_asset" && call.finishedAt === null),
+      ).toBe(true);
+    });
     await expect(
-      Effect.runPromise(broker.rollbackScriptChange("studio-1", changeId)),
-    ).rejects.toThrow("Script changed since this timeline step");
-    expect(source).toBe("print('changed elsewhere')");
+      Effect.runPromise(broker.decideAssetInsertion("studio-1", "123", true)),
+    ).resolves.toBe(false);
+    await Effect.runPromise(broker.decideAssetInsertion("studio-1", "987", false));
+    await expect(insertion).resolves.toMatchObject({
+      isError: true,
+      content: expect.arrayContaining([
+        { type: "text", text: expect.stringContaining("not approved") },
+      ]),
+    });
+    expect(upstream.callTool).not.toHaveBeenCalledWith("insert_asset", input, expect.anything());
   });
 
   it("describes a closed helper with its exit status and stderr", () => {

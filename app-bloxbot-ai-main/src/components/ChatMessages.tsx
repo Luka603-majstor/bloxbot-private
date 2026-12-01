@@ -301,6 +301,7 @@ function ToolRow({
   detail,
   running = false,
   failed = false,
+  toggleContent = false,
   children,
 }: {
   icon: LucideIcon;
@@ -308,6 +309,7 @@ function ToolRow({
   detail?: string;
   running?: boolean;
   failed?: boolean;
+  toggleContent?: boolean;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -344,11 +346,23 @@ function ToolRow({
           {summary}
         </div>
       )}
-      {open && children && (
-        <div className="animate-disclosure-expand mb-1 ml-1.5 mt-1 min-w-0 border-l pl-3">
-          {children}
-        </div>
-      )}
+      {open && children ? (
+        toggleContent ? (
+          <button
+            type="button"
+            aria-label="Collapse thought"
+            aria-expanded={open}
+            onClick={() => setOpen(false)}
+            className="animate-disclosure-expand mb-1 ml-1.5 mt-1 block min-w-0 border-l pl-3 text-left"
+          >
+            {children}
+          </button>
+        ) : (
+          <div className="animate-disclosure-expand mb-1 ml-1.5 mt-1 min-w-0 border-l pl-3">
+            {children}
+          </div>
+        )
+      ) : null}
     </div>
   );
 }
@@ -728,7 +742,7 @@ const TextPartView = memo(
   (prev, next) => prev.part.text === next.part.text,
 );
 
-const ReasoningPartView = memo(function ReasoningPartView({
+export const ReasoningPartView = memo(function ReasoningPartView({
   part,
 }: {
   part: Extract<Part, { type: "reasoning" }>;
@@ -736,10 +750,15 @@ const ReasoningPartView = memo(function ReasoningPartView({
   if (!part.text) return null;
   const thinking = !part.time?.end;
   return (
-    <ToolRow icon={Brain} label={thinking ? "Thinking" : "Thought"} running={thinking}>
-      <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
+    <ToolRow
+      icon={Brain}
+      label={thinking ? "Thinking" : "Thought"}
+      running={thinking}
+      toggleContent
+    >
+      <span className="block whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
         {part.text}
-      </p>
+      </span>
     </ToolRow>
   );
 });

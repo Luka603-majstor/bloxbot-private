@@ -1,12 +1,15 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { Schema } from "effect";
 
 import type {
   AttributeType,
   ExplorerDetailsRequest,
   ExplorerEdit,
   ExplorerEditResult,
+  ExplorerEditUndoSnapshot,
   ExplorerNodeDetails,
 } from "../src/lib/explorer";
+import { ExplorerEditUndoSnapshotSchema } from "../src/lib/explorer";
 import type { StudioTarget, StudioTargetDiscovery, StudioTargetSelection } from "../src/types/studioTarget";
 
 export type CallStudioTool = (
@@ -809,7 +812,13 @@ local FROM_TEXT = {
   end,
   EnumItem = function(current, text)
     local itemName = string.match(text, "([^.]+)$")
-    for _, item in current.EnumType:GetEnumItems() do
+    local enumType = if current ~= nil then current.EnumType else nil
+    if enumType == nil then
+      local enumName = string.match(text, "^Enum%.(%w+)%.")
+      if enumName then enumType = (Enum :: any)[enumName] end
+    end
+    if enumType == nil then doesNotFit() end
+    for _, item in enumType:GetEnumItems() do
       if item.Name == itemName then return item end
     end
     doesNotFit()
@@ -910,7 +919,23 @@ const ATTRIBUTE_DEFAULTS: Record<AttributeType, string> = {
 const KEEP_NAME_LUAU = "local name = instance.Name";
 
 const EDIT_LUAU: Record<ExplorerEdit["action"], (edit: any) => string> = {
-  rename: ({ name }) => `${STRUCTURE_GUARD_LUAU}instance.Name = ${JSON.stringify(name)}
+  rename: ({ name }) => `${STRUCTURE_GUARD_LUAU}
+local before = instance.Name
+instance.Name = ${JSON.stringify(name)}
+local after = instance.Name
+local matchingSiblings = 0
+for _, sibling in instance.Parent:GetChildren() do
+  if sibling.Name == after then matchingSiblings += 1 end
+end
+local undoSnapshot = if before ~= after and matchingSiblings == 1 then {
+  action = "rename",
+  kind = "name",
+  field = "Name",
+  before = before,
+  after = after,
+  beforePresent = true,
+  afterPresent = true,
+} else nil
 ${KEEP_NAME_LUAU}`,
   // A duplicate needs its own name: the tree shows objects sharing a path as one row.
   duplicate: () => `${STRUCTURE_GUARD_LUAU}local copy = instance:Clone()
@@ -935,6 +960,12 @@ instance.Parent = nil`,
     const fieldName = JSON.stringify(field);
     const type = JSON.stringify(valueType);
     const text = JSON.stringify(value);
+    const readCurrent =
+      kind === "attribute"
+        ? `instance:GetAttribute(${fieldName})`
+        : field === "Pivot"
+          ? "instance:GetPivot()"
+          : `instance[${fieldName}]`;
     const write =
       kind === "attribute"
         ? `local current = instance:GetAttribute(${fieldName})
@@ -947,22 +978,107 @@ else
   error("This object has no pivot")
 end`
           : `instance[${fieldName}] = valueFromText(${type}, instance[${fieldName}], ${text})`;
-    return `${VALUE_FROM_TEXT_LUAU}
+    return `${VALUE_TO_TEXT_LUAU}
+${VALUE_FROM_TEXT_LUAU}
+local beforeValue = ${readCurrent}
+local beforeType = if ${field === "Pivot" ? "true" : "false"} then "CFrame" else typeof(beforeValue)
+local beforeFormatter = TO_TEXT[beforeType]
+local beforeText = if beforeValue ~= nil and beforeFormatter then beforeFormatter(beforeValue) else nil
 ${write}
+local afterValue = ${readCurrent}
+local afterType = if ${field === "Pivot" ? "true" : "false"} then "CFrame" else typeof(afterValue)
+local afterFormatter = TO_TEXT[afterType]
+local afterText = if afterValue ~= nil and afterFormatter then afterFormatter(afterValue) else nil
+local undoSnapshot = nil
+if ${JSON.stringify(field !== "Parent" && valueType !== "Instance")} and beforeText and afterText and beforeType == afterType and beforeText ~= afterText then
+  undoSnapshot = {
+    action = "setField",
+    kind = ${JSON.stringify(kind)},
+    field = ${fieldName},
+    valueType = beforeType,
+    before = beforeText,
+    after = afterText,
+    beforePresent = true,
+    afterPresent = true,
+  }
+end
 ${KEEP_NAME_LUAU}`;
   },
   addAttribute: ({ field, valueType }: { field: string; valueType: AttributeType }) => {
     const fieldName = JSON.stringify(field);
-    return `if instance:GetAttribute(${fieldName}) ~= nil then error("This attribute already exists") end
-instance:SetAttribute(${fieldName}, ${ATTRIBUTE_DEFAULTS[valueType]})
+    return `${VALUE_TO_TEXT_LUAU}
+if instance:GetAttribute(${fieldName}) ~= nil then error("This attribute already exists") end
+local value = ${ATTRIBUTE_DEFAULTS[valueType]}
+instance:SetAttribute(${fieldName}, value)
+local valueType = typeof(value)
+local formatter = TO_TEXT[valueType]
+local valueText = formatter and formatter(value)
+local undoSnapshot = if valueText then {
+  action = "addAttribute",
+  kind = "attribute",
+  field = ${fieldName},
+  valueType = valueType,
+  before = "",
+  after = valueText,
+  beforePresent = false,
+  afterPresent = true,
+} else nil
 ${KEEP_NAME_LUAU}`;
   },
-  removeAttribute: ({ field }) => `instance:SetAttribute(${JSON.stringify(field)}, nil)
-${KEEP_NAME_LUAU}`,
-  addTag: ({ field }) => `instance:AddTag(${JSON.stringify(field)})
-${KEEP_NAME_LUAU}`,
-  removeTag: ({ field }) => `instance:RemoveTag(${JSON.stringify(field)})
-${KEEP_NAME_LUAU}`,
+  removeAttribute: ({ field }) => {
+    const fieldName = JSON.stringify(field);
+    return `${VALUE_TO_TEXT_LUAU}
+local beforeValue = instance:GetAttribute(${fieldName})
+local beforeType = if beforeValue ~= nil then typeof(beforeValue) else nil
+local beforeFormatter = beforeType and TO_TEXT[beforeType]
+local beforeText = beforeFormatter and beforeFormatter(beforeValue)
+instance:SetAttribute(${fieldName}, nil)
+local undoSnapshot = if beforeText then {
+  action = "removeAttribute",
+  kind = "attribute",
+  field = ${fieldName},
+  valueType = beforeType,
+  before = beforeText,
+  after = "",
+  beforePresent = true,
+  afterPresent = false,
+} else nil
+${KEEP_NAME_LUAU}`;
+  },
+  addTag: ({ field }) => {
+    const fieldName = JSON.stringify(field);
+    return `local CollectionService = game:GetService("CollectionService")
+local before = CollectionService:HasTag(instance, ${fieldName})
+instance:AddTag(${fieldName})
+local after = CollectionService:HasTag(instance, ${fieldName})
+local undoSnapshot = if before ~= after then {
+  action = "addTag",
+  kind = "tag",
+  field = ${fieldName},
+  before = tostring(before),
+  after = tostring(after),
+  beforePresent = true,
+  afterPresent = true,
+} else nil
+${KEEP_NAME_LUAU}`;
+  },
+  removeTag: ({ field }) => {
+    const fieldName = JSON.stringify(field);
+    return `local CollectionService = game:GetService("CollectionService")
+local before = CollectionService:HasTag(instance, ${fieldName})
+instance:RemoveTag(${fieldName})
+local after = CollectionService:HasTag(instance, ${fieldName})
+local undoSnapshot = if before ~= after then {
+  action = "removeTag",
+  kind = "tag",
+  field = ${fieldName},
+  before = tostring(before),
+  after = tostring(after),
+  beforePresent = true,
+  afterPresent = true,
+} else nil
+${KEEP_NAME_LUAU}`;
+  },
 };
 
 /** Runs as one call, which Studio records as a change. A playtest's changes wouldn't last, so it's Edit only. */
@@ -976,7 +1092,7 @@ export async function editExplorerObject(
     datamodel_type: "Edit",
     code: `${findObjectLuau(edit)}
 ${EDIT_LUAU[edit.action](edit)}
-return game:GetService("HttpService"):JSONEncode({ name = name })`,
+return game:GetService("HttpService"):JSONEncode({ name = name, undoSnapshot = undoSnapshot })`,
   });
   const error = mcpError(result);
   if (error) {
@@ -984,5 +1100,134 @@ return game:GetService("HttpService"):JSONEncode({ name = name })`,
   }
   const name = mcpData(result)?.name;
   if (typeof name !== "string") throw new Error("Studio returned an unreadable answer");
-  return { name };
+  const rawSnapshot = mcpData(result)?.undoSnapshot;
+  const undoSnapshot =
+    rawSnapshot === null || rawSnapshot === undefined
+      ? undefined
+      : Schema.decodeUnknownSync(ExplorerEditUndoSnapshotSchema)(rawSnapshot);
+  return { name, ...(undoSnapshot ? { undoSnapshot } : {}) };
+}
+
+/** Reverses only an edit whose exact post-edit value is still present in Studio. */
+export async function rollbackExplorerObject(
+  callTool: CallStudioTool,
+  studioId: string,
+  edit: ExplorerEdit,
+  snapshot: ExplorerEditUndoSnapshot,
+): Promise<void> {
+  const field = JSON.stringify(snapshot.field);
+  const before = JSON.stringify(snapshot.before);
+  const after = JSON.stringify(snapshot.after);
+  let target = edit;
+  let rollback: string;
+
+  if (snapshot.action === "rename") {
+    if (edit.action !== "rename" || !edit.path.endsWith(`.${snapshot.before}`)) {
+      throw new Error("The renamed Explorer target cannot be located safely.");
+    }
+    const renamedPath = `${edit.path.slice(0, -snapshot.before.length)}${snapshot.after}`;
+    target = {
+      ...edit,
+      path: renamedPath,
+      occurrence: 0,
+      occurrences: 1,
+    };
+    rollback = `if instance.Name ~= ${after} then
+  error("The instance name changed after BloxBot renamed it; rollback was not applied")
+end
+instance.Name = ${before}
+if instance.Name ~= ${before} then
+  error("Studio did not confirm the original instance name")
+end`;
+  } else if (snapshot.action === "setField") {
+    if (!snapshot.valueType) throw new Error("This field change has no recorded value type.");
+    const read =
+      snapshot.kind === "attribute"
+        ? `instance:GetAttribute(${field})`
+        : snapshot.field === "Pivot"
+          ? "instance:GetPivot()"
+          : `instance[${field}]`;
+    const write =
+      snapshot.kind === "attribute"
+        ? `instance:SetAttribute(${field}, restoredValue)`
+        : snapshot.field === "Pivot"
+          ? "instance:PivotTo(restoredValue)"
+          : `instance[${field}] = restoredValue`;
+    rollback = `local currentValue = ${read}
+if currentValue == nil then error("The edited value no longer exists") end
+local currentType = if ${snapshot.field === "Pivot" ? "true" : "false"} then "CFrame" else typeof(currentValue)
+local formatter = TO_TEXT[currentType]
+if currentType ~= ${JSON.stringify(snapshot.valueType)} or not formatter or formatter(currentValue) ~= ${after} then
+  error("The field changed after BloxBot edited it; rollback was not applied")
+end
+local restoredValue = valueFromText(${JSON.stringify(snapshot.valueType)}, currentValue, ${before})
+${write}
+local restored = ${read}
+local restoredFormatter = TO_TEXT[if ${snapshot.field === "Pivot" ? "true" : "false"} then "CFrame" else typeof(restored)]
+if restored == nil or not restoredFormatter or restoredFormatter(restored) ~= ${before} then
+  error("Studio did not confirm the original field value")
+end`;
+  } else if (snapshot.kind === "tag") {
+    rollback = `local CollectionService = game:GetService("CollectionService")
+local current = CollectionService:HasTag(instance, ${field})
+if tostring(current) ~= ${after} then
+  error("The tag changed after BloxBot edited it; rollback was not applied")
+end
+if ${before} == "true" then
+  instance:AddTag(${field})
+else
+  instance:RemoveTag(${field})
+end
+if tostring(CollectionService:HasTag(instance, ${field})) ~= ${before} then
+  error("Studio did not confirm the original tag state")
+end`;
+  } else if (snapshot.action === "addAttribute") {
+    if (!snapshot.valueType) throw new Error("This attribute change has no recorded value type.");
+    rollback = `local current = instance:GetAttribute(${field})
+local formatter = if current ~= nil then TO_TEXT[typeof(current)] else nil
+if not formatter or typeof(current) ~= ${JSON.stringify(snapshot.valueType)} or formatter(current) ~= ${after} then
+  error("The attribute changed after BloxBot edited it; rollback was not applied")
+end
+instance:SetAttribute(${field}, nil)
+if instance:GetAttribute(${field}) ~= nil then error("Studio did not confirm attribute removal") end`;
+  } else if (snapshot.action === "removeAttribute") {
+    if (!snapshot.valueType) throw new Error("This attribute change has no recorded value type.");
+    rollback = `if instance:GetAttribute(${field}) ~= nil then
+  error("The attribute changed after BloxBot removed it; rollback was not applied")
+end
+local restoredValue = valueFromText(${JSON.stringify(snapshot.valueType)}, nil, ${before})
+instance:SetAttribute(${field}, restoredValue)
+local current = instance:GetAttribute(${field})
+local formatter = if current ~= nil then TO_TEXT[typeof(current)] else nil
+if not formatter or typeof(current) ~= ${JSON.stringify(snapshot.valueType)} or formatter(current) ~= ${before} then
+  error("Studio did not confirm the original attribute value")
+end`;
+  } else {
+    rollback = `local current = instance:GetAttribute(${field})
+local formatter = if current ~= nil then TO_TEXT[typeof(current)] else nil
+if not formatter or typeof(current) ~= ${JSON.stringify(snapshot.valueType ?? "")} or formatter(current) ~= ${after} then
+  error("The attribute changed after BloxBot edited it; rollback was not applied")
+end
+instance:SetAttribute(${field}, valueFromText(${JSON.stringify(snapshot.valueType ?? "")}, current, ${before}))
+local restored = instance:GetAttribute(${field})
+local restoredFormatter = if restored ~= nil then TO_TEXT[typeof(restored)] else nil
+if not restoredFormatter or restoredFormatter(restored) ~= ${before} then
+  error("Studio did not confirm the original attribute value")
+end`;
+  }
+
+  const result = await callTool("execute_luau", {
+    studio_id: studioId,
+    datamodel_type: "Edit",
+    code: `${findObjectLuau(target)}
+${VALUE_TO_TEXT_LUAU}
+${VALUE_FROM_TEXT_LUAU}
+${rollback}
+return game:GetService("HttpService"):JSONEncode({ restored = true })`,
+  });
+  const error = mcpError(result);
+  if (error) throw new Error(error);
+  if (mcpData(result)?.restored !== true) {
+    throw new Error("Studio did not confirm the Explorer rollback.");
+  }
 }

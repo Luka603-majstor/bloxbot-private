@@ -186,8 +186,10 @@ describe("advanced 3D modeling planner", () => {
 
     expect(report).toMatchObject({
       status: "needs_refinement",
+      productionReadiness: "blocked_visual_review",
       measuredDimensions: [10, 8, 6],
       visualInspection: "not_performed",
+      visualInspectionRequired: true,
       checks: expect.arrayContaining([
         expect.objectContaining({ id: "dimensions", status: "passed" }),
         expect.objectContaining({ id: "component-bounds", status: "failed" }),

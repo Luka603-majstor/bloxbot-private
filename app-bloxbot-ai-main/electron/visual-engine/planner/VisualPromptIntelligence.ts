@@ -21,6 +21,12 @@ export interface EnhancedPrompt {
   };
 }
 
+export interface VisualPromptBriefOptions {
+  dimensionsStuds?: readonly [number, number, number];
+  dimensionSource?: "user" | "estimated";
+  components?: readonly { name: string; purpose: string }[];
+}
+
 /**
  * Prompt intelligence templates for generating high-quality Roblox 3D visual assets.
  */
@@ -201,16 +207,28 @@ export function detectPromptCategory(query: string): PromptTemplateCategory {
 export function enhanceVisualPrompt(
   inputPrompt: string,
   preferredCategory?: PromptTemplateCategory,
+  brief: VisualPromptBriefOptions = {},
 ): EnhancedPrompt {
   const category = preferredCategory ?? detectPromptCategory(inputPrompt);
   const template = VISUAL_PROMPT_TEMPLATES[category];
 
   const enrichedDetails = [
-    template.prefix,
-    `Subject: ${inputPrompt.trim()}`,
-    ...template.details,
-    ...template.robloxConstraints,
-  ].join(". ");
+    `USER REQUEST — preserve this subject and intent without adding unrelated objects: ${inputPrompt.trim()}`,
+    `CATEGORY: ${category}`,
+    `VISUAL DIRECTION: ${template.prefix}`,
+    `CONSTRUCTION DETAILS: ${template.details.join("; ")}`,
+    brief.dimensionsStuds
+      ? `TARGET SIZE: ${brief.dimensionsStuds.join(" x ")} Roblox studs (${brief.dimensionSource ?? "estimated"}; use as a scale target, not a measured result)`
+      : "TARGET SIZE: use user-provided dimensions if available; otherwise make a conservative scale estimate and label it",
+    brief.components?.length
+      ? `REQUIRED COMPONENTS: ${brief.components.map(({ name, purpose }) => `${name} (${purpose})`).join("; ")}`
+      : "",
+    `ROBLOX CONSTRAINTS: ${template.robloxConstraints.join("; ")}`,
+    "GROUNDING AND INTEGRATION: keep the model grounded, use an intentional pivot and hierarchy, and separate visible geometry from collision where appropriate",
+    "UNSPECIFIED DETAILS: make only minimal assumptions needed to complete the requested form; do not invent text, branding, characters, accessories, or gameplay behavior",
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   return {
     originalPrompt: inputPrompt,

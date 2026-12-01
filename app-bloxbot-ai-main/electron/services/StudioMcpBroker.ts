@@ -13,8 +13,9 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { dirname } from "node:path";
 import { Context, Data, Effect, Layer, Schedule } from "effect";
 
 import { checkToolPermission, sanitizeLogOutput } from "../visual-engine/mcp/RobloxPermissions";
@@ -47,14 +48,48 @@ import {
 } from "../visual-engine/Advanced3DModelingTool";
 import {
   analyzeVisualPerformance,
+  performanceSnapshotFromResult,
+  type PerformanceSnapshot,
   visualPerformanceAnalysisTool,
   VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
 } from "../visual-engine/VisualPerformanceAnalyzer";
 import {
+  analyzeLuauImpactTool,
+  LUAU_IMPACT_ANALYSIS_TOOL_NAME,
+  luauImpactAnalysisTool,
+} from "../visual-engine/LuauImpactAnalyzer";
+import {
+  analyzeLuauDiagnosticsTool,
+  LUAU_DIAGNOSTICS_TOOL_NAME,
+  luauDiagnosticsTool,
+} from "../visual-engine/LuauDiagnostics";
+import {
+  type BuildPlan,
+  type BuildCheckResult,
+  type BuildTask,
+  type PendingScriptReview,
+  PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+  previewScriptChangeTool,
+  RECORD_BUILD_PLAN_TOOL_NAME,
+  recordBuildPlanTool,
+  RUN_BUILD_CHECK_TOOL_NAME,
+  runBuildCheckTool,
+  classifyBuildCheckResult,
+  sourceDiff,
+  UPDATE_BUILD_TASK_TOOL_NAME,
+  updateBuildTaskTool,
+  validateBuildPlanInput,
+} from "../visual-engine/ProductionWorkflowTools";
+import {
   rankAssetSearchResults,
   type RawAssetSearchResult,
 } from "../visual-engine/decision/AssetSearchRanker";
-import { mcpData } from "../studioQueries";
+import {
+  editExplorerObject as applyExplorerObjectEdit,
+  mcpData,
+  rollbackExplorerObject as applyExplorerObjectRollback,
+} from "../studioQueries";
+import type { ExplorerEdit, ExplorerEditUndoSnapshot, ExplorerEditResult } from "../../src/lib/explorer";
 import type {
   AssetSearchCategory,
   AssetSearchQuery,
@@ -246,6 +281,29 @@ export interface StudioMcpBrokerService {
     studioId: string,
     changeId: string,
   ) => Effect.Effect<void, StudioMcpBrokerError>;
+  readonly editExplorerObject: (
+    studioId: string,
+    edit: ExplorerEdit,
+  ) => Effect.Effect<ExplorerEditResult, StudioMcpBrokerError>;
+  readonly rollbackExplorerObject: (
+    studioId: string,
+    edit: ExplorerEdit,
+    snapshot: ExplorerEditUndoSnapshot,
+  ) => Effect.Effect<void, StudioMcpBrokerError>;
+  readonly decideAssetInsertion: (
+    studioId: string,
+    assetId: string,
+    approved: boolean,
+  ) => Effect.Effect<boolean>;
+  readonly listPendingScriptReviews: (
+    studioId: string,
+  ) => Effect.Effect<readonly PendingScriptReview[]>;
+  readonly decideScriptChangeReview: (
+    studioId: string,
+    reviewId: string,
+    approved: boolean,
+  ) => Effect.Effect<boolean>;
+  readonly getBuildPlan: (studioId: string) => Effect.Effect<BuildPlan | null>;
   readonly status: Effect.Effect<StudioMcpStatus>;
   /** The tools Studio's MCP server currently advertises. Fails when it is unreachable. */
   readonly listTools: Effect.Effect<{ tools: Tool[] }, StudioMcpBrokerError>;
@@ -597,6 +655,20 @@ interface BrokerResource extends StudioMcpBrokerService {
 
 const MAX_TIMELINE_SOURCE_LENGTH = 250_000;
 const MAX_TIMELINE_SNAPSHOTS = 50;
+const MAX_PENDING_ASSET_APPROVALS = 20;
+const ASSET_APPROVAL_TIMEOUT_MS = 120_000;
+const MAX_PENDING_SCRIPT_REVIEWS = 10;
+const MAX_BUILD_PLANS = 100;
+const MAX_SCRIPT_REVIEW_SOURCE_LENGTH = 250_000;
+
+interface PendingAssetApproval {
+  finish(approved: boolean): void;
+}
+
+interface PendingScriptChangeApproval {
+  review: PendingScriptReview;
+  finish(approved: boolean): void;
+}
 
 interface ScriptChangeSnapshot {
   id: string;
@@ -604,6 +676,118 @@ interface ScriptChangeSnapshot {
   path: string;
   before: string;
   after: string;
+}
+
+async function loadBuildPlans(filePath?: string): Promise<Map<string, BuildPlan>> {
+  const plans = new Map<string, BuildPlan>();
+  if (!filePath) return plans;
+  let contents: string;
+  try {
+    contents = await readFile(filePath, "utf8");
+  } catch (cause) {
+    if (cause !== null && typeof cause === "object" && "code" in cause && cause.code === "ENOENT") {
+      return plans;
+    }
+    throw cause;
+  }
+  const parsed: unknown = JSON.parse(contents);
+  if (!Array.isArray(parsed) || parsed.length > MAX_BUILD_PLANS) {
+    throw new Error("The saved Studio workflow plan file has an invalid format.");
+  }
+  for (const [index, item] of parsed.entries()) {
+    if (
+      !isRecord(item) ||
+      typeof item.studioId !== "string" ||
+      !item.studioId ||
+      typeof item.projectKey !== "string" ||
+      !item.projectKey ||
+      item.studioId.length > 512 ||
+      item.projectKey.length > 256 ||
+      typeof item.updatedAt !== "number" ||
+      !Number.isFinite(item.updatedAt) ||
+      !Array.isArray(item.tasks) ||
+      item.tasks.length === 0 ||
+      item.tasks.length > 100 ||
+      !Array.isArray(item.requiredChecks) ||
+      item.requiredChecks.length > 40 ||
+      item.requiredChecks.some(
+        (check) => typeof check !== "string" || !check.trim() || check.length > 256,
+      )
+    ) {
+      throw new Error(`Saved Studio workflow plan ${index + 1} is invalid.`);
+    }
+    const requiredChecks = item.requiredChecks as string[];
+    const tasks = item.tasks.map((task): BuildTask => {
+      if (
+        !isRecord(task) ||
+        typeof task.id !== "string" ||
+        !task.id.trim() ||
+        task.id.length > 128 ||
+        typeof task.title !== "string" ||
+        !task.title.trim() ||
+        task.title.length > 500 ||
+        (task.status !== "pending" &&
+          task.status !== "in_progress" &&
+          task.status !== "completed")
+      ) {
+        throw new Error(`Saved Studio workflow plan ${index + 1} contains an invalid task.`);
+      }
+      return { id: task.id, title: task.title, status: task.status };
+    });
+    const rawCheckResults = item.checkResults ?? [];
+    if (!Array.isArray(rawCheckResults) || rawCheckResults.length > 40) {
+      throw new Error(`Saved Studio workflow plan ${index + 1} has invalid check results.`);
+    }
+    const checkResults = rawCheckResults.map((result): BuildCheckResult => {
+      if (
+        !isRecord(result) ||
+        typeof result.checkId !== "string" ||
+        !requiredChecks.includes(result.checkId) ||
+        typeof result.toolName !== "string" ||
+        result.toolName.length > 256 ||
+        (result.status !== "pass" &&
+          result.status !== "fail" &&
+          result.status !== "not_testable") ||
+        typeof result.evidence !== "string" ||
+        result.evidence.length > 4_000 ||
+        typeof result.recordedAt !== "number" ||
+        !Number.isFinite(result.recordedAt)
+      ) {
+        throw new Error(`Saved Studio workflow plan ${index + 1} contains an invalid check result.`);
+      }
+      return {
+        checkId: result.checkId,
+        toolName: result.toolName,
+        status: result.status,
+        evidence: result.evidence,
+        recordedAt: result.recordedAt,
+      };
+    });
+    plans.set(item.studioId, {
+      studioId: item.studioId,
+      projectKey: item.projectKey,
+      tasks,
+      requiredChecks,
+      checkResults,
+      updatedAt: item.updatedAt,
+    });
+  }
+  return plans;
+}
+
+async function persistBuildPlans(filePath: string | undefined, plans: readonly BuildPlan[]) {
+  if (!filePath) return;
+  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+  await mkdir(dirname(filePath), { recursive: true });
+  try {
+    await writeFile(temporaryPath, JSON.stringify(plans, null, 2), {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    await rename(temporaryPath, filePath);
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
 }
 
 function textFromResult(result: CallToolResult): string | null {
@@ -849,8 +1033,10 @@ export async function startStudioMcpBroker(
   upstream: StudioMcpUpstream,
   localBlenderAssetTasks?: LocalBlenderAssetTasks,
   liveBlenderMcp?: LiveBlenderMcp,
+  workflowFilePath?: string,
 ): Promise<BrokerResource> {
   process.stderr.write("[studio-mcp] broker starting\n");
+  const workflowPlans = await loadBuildPlans(workflowFilePath);
   const toolExecutor = new RobloxToolExecutor({
     serverIdentity: "roblox-studio",
     serverGeneration: () => upstream.serverGeneration?.() ?? 0,
@@ -869,6 +1055,58 @@ export async function startStudioMcpBroker(
     },
   });
   const scriptChanges = new Map<string, ScriptChangeSnapshot>();
+  const performanceSnapshots = new Map<string, PerformanceSnapshot>();
+  const pendingAssetApprovals = new Map<string, PendingAssetApproval>();
+  const pendingScriptApprovals = new Map<string, PendingScriptChangeApproval>();
+  const cloneBuildPlans = () =>
+    new Map(
+      [...workflowPlans].map(([key, plan]) => [
+        key,
+        {
+          ...plan,
+          tasks: plan.tasks.map((task) => ({ ...task })),
+          requiredChecks: [...plan.requiredChecks],
+          checkResults: plan.checkResults.map((result) => ({ ...result })),
+        },
+      ]),
+    );
+  const restoreBuildPlans = (snapshot: Map<string, BuildPlan>) => {
+    workflowPlans.clear();
+    for (const [key, plan] of snapshot) workflowPlans.set(key, plan);
+  };
+  let planPersistQueue: Promise<void> = Promise.resolve();
+  const persistCurrentBuildPlans = () => {
+    const snapshot = [...workflowPlans.values()].map((plan) => ({
+      ...plan,
+      tasks: plan.tasks.map((task) => ({ ...task })),
+      requiredChecks: [...plan.requiredChecks],
+      checkResults: plan.checkResults.map((result) => ({ ...result })),
+    }));
+    const pending = planPersistQueue
+      .catch(() => undefined)
+      .then(() => persistBuildPlans(workflowFilePath, snapshot));
+    planPersistQueue = pending;
+    return pending;
+  };
+  const invalidateBuildChecks = async (plan: BuildPlan) => {
+    if (
+      plan.checkResults.length === 0 &&
+      plan.tasks.at(-1)?.status !== "completed"
+    ) {
+      return;
+    }
+    const previousPlans = cloneBuildPlans();
+    plan.checkResults = [];
+    const finalTask = plan.tasks.at(-1);
+    if (finalTask?.status === "completed") finalTask.status = "in_progress";
+    plan.updatedAt = Date.now();
+    try {
+      await persistCurrentBuildPlans();
+    } catch (cause) {
+      restoreBuildPlans(previousPlans);
+      throw cause;
+    }
+  };
   const toolCalls = new Map<string, StudioToolCallRecord>();
   const TOOL_CALL_RETENTION_MS = 10 * 60 * 1000;
   const MAX_TOOL_CALLS = 100;
@@ -924,10 +1162,38 @@ export async function startStudioMcpBroker(
     name: string,
     args: Record<string, unknown>,
     options?: { signal?: AbortSignal },
+    userApprovedExplorerEdit = false,
   ): Promise<CallToolResult> => {
     const callUpstream = (toolName: string, toolArgs: Record<string, unknown>) =>
       toolExecutor.callTool(toolName, toolArgs, options);
     const isMultiEdit = isToolName(name, "multi_edit");
+    const isEditExecution =
+      isToolName(name, "execute_luau") &&
+      (args.datamodel_type === "Edit" || args.datamodelType === "Edit");
+    if (isMultiEdit || (isEditExecution && !userApprovedExplorerEdit)) {
+      return CallToolResultSchema.parse({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "Studio script writes are blocked until a build plan is recorded and the change is approved in bloxbot_preview_script_change.",
+          },
+        ],
+      });
+    }
+    if (isEditExecution && userApprovedExplorerEdit) {
+      const studioId = getStudioId(args);
+      const plan = studioId ? workflowPlans.get(studioId) : undefined;
+      if (plan) {
+        try {
+          await invalidateBuildChecks(plan);
+        } catch (cause) {
+          return toolError(
+            `The Explorer edit was blocked because previous check results could not be invalidated. ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        }
+      }
+    }
     const path = isMultiEdit ? getScriptPath(args) : null;
     const studioId = path ? getStudioId(args) : null;
     let before: string | null = null;
@@ -942,10 +1208,154 @@ export async function startStudioMcpBroker(
       }
     }
 
-    const result = await trackToolCall(name, args, () =>
-      toolExecutor.callTool(name, args, options),
-    );
+    let assetReviewReceipt: Record<string, unknown> | null = null;
+    const result = await trackToolCall(name, args, async () => {
+      if (isToolName(name, "insert_asset")) {
+        const studioId = getStudioId(args);
+        const rawAssetId = args.asset_id ?? args.assetId ?? args.assetID ?? args.id;
+        const assetId =
+          typeof rawAssetId === "number" && Number.isSafeInteger(rawAssetId)
+            ? String(rawAssetId)
+            : rawAssetId;
+        if (
+          !studioId ||
+          typeof assetId !== "string" ||
+          !/^[1-9]\d{0,19}$/.test(assetId)
+        ) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked: an exact Studio ID and numeric asset ID are required for explicit review.",
+              },
+            ],
+          });
+        }
+        const plan = workflowPlans.get(studioId);
+        if (!plan || plan.tasks.length === 0) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked until a Studio build plan is recorded.",
+              },
+            ],
+          });
+        }
+        const activeTask = plan.tasks.find((task) => task.status === "in_progress");
+        if (!activeTask) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked until the current build task is marked in progress.",
+              },
+            ],
+          });
+        }
+        const key = `${studioId}\0${assetId}`;
+        if (pendingAssetApprovals.has(key) || pendingAssetApprovals.size >= MAX_PENDING_ASSET_APPROVALS) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked because its review is already pending or the review queue is full.",
+              },
+            ],
+          });
+        }
+        const approved = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          let onAbort = () => {};
+          const finish = (decision: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            options?.signal?.removeEventListener("abort", onAbort);
+            pendingAssetApprovals.delete(key);
+            resolve(decision);
+          };
+          onAbort = () => finish(false);
+          pendingAssetApprovals.set(key, { finish });
+          timer = setTimeout(() => finish(false), ASSET_APPROVAL_TIMEOUT_MS);
+          options?.signal?.addEventListener("abort", onAbort, { once: true });
+          if (options?.signal?.aborted) onAbort();
+        });
+        assetReviewReceipt = {
+          type: "asset_insertion",
+          studioId,
+          assetId,
+          decision: approved ? "approved" : "declined_or_expired",
+          recordedAt: Date.now(),
+        };
+        if (!approved) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was not approved before the review was declined, cancelled, or timed out.",
+              },
+            ],
+          });
+        }
+        if (workflowPlans.get(studioId) !== plan) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked because the build plan changed during review.",
+              },
+            ],
+          });
+        }
+        if (plan.tasks.find((task) => task.id === activeTask.id)?.status !== "in_progress") {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Asset insertion was blocked because its build task is no longer active.",
+              },
+            ],
+          });
+        }
+        try {
+          await invalidateBuildChecks(plan);
+        } catch (cause) {
+          return CallToolResultSchema.parse({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Asset insertion was blocked because prior check results could not be invalidated. ${cause instanceof Error ? cause.message : String(cause)}`,
+              },
+            ],
+          });
+        }
+      }
+      return toolExecutor.callTool(name, args, options);
+    });
     const annotatedResult = annotateAssetSearchResult(name, args, result);
+    if (assetReviewReceipt) {
+      annotatedResult.content = [
+        ...(annotatedResult.content ?? []),
+        {
+          type: "text",
+          text: `BloxBot review receipt: ${JSON.stringify(assetReviewReceipt)}`,
+        },
+      ];
+      annotatedResult._meta = {
+        ...annotatedResult._meta,
+        bloxbotReview: assetReviewReceipt,
+      };
+    }
     if (!isMultiEdit) return annotatedResult;
 
     const stepId = randomUUID();
@@ -998,6 +1408,580 @@ export async function startStudioMcpBroker(
     });
   };
 
+  const toolError = (
+    message: string,
+    metadata?: Record<string, unknown>,
+  ): CallToolResult =>
+    CallToolResultSchema.parse({
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: metadata?.bloxbotReview
+            ? `${message}\nReview receipt: ${JSON.stringify(metadata.bloxbotReview)}`
+            : message,
+        },
+      ],
+      ...(metadata ? { _meta: metadata } : {}),
+    });
+  const toolJson = (value: unknown, metadata?: Record<string, unknown>): CallToolResult =>
+    CallToolResultSchema.parse({
+      content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
+      ...(metadata ? { _meta: metadata } : {}),
+    });
+  const callStagedScriptChange = async (
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> => {
+    const studioId = getStudioId(args);
+    const path = getScriptPath(args);
+    const newSource = args.new_source;
+    const summary = typeof args.summary === "string" ? args.summary.slice(0, 500) : "";
+    if (!studioId || !path || typeof newSource !== "string") {
+      return toolError("A Studio ID, script path, and complete new source are required.");
+    }
+    if (newSource.length > MAX_SCRIPT_REVIEW_SOURCE_LENGTH) {
+      return toolError("The proposed script source exceeds the 250,000-character review limit.");
+    }
+    const plan = workflowPlans.get(studioId);
+    if (!plan || plan.tasks.length === 0) {
+      return toolError("Script changes are blocked until bloxbot_record_build_plan records a plan.");
+    }
+    const activeTask = plan.tasks.find((task) => task.status === "in_progress");
+    if (!activeTask) {
+      return toolError("Script changes are blocked until the current build task is marked in progress.");
+    }
+    const toolList = await toolExecutor.listTools();
+    const readTool = toolList.tools.find((tool) => isToolName(tool.name, "script_read"));
+    const executeTool = toolList.tools.find((tool) => isToolName(tool.name, "execute_luau"));
+    if (!readTool || !executeTool) {
+      return toolError("Studio must advertise script_read and execute_luau to stage this change.");
+    }
+    const segments = path.replace(/^game\./, "").split(".");
+    if (
+      !segments.length ||
+      segments.some(
+        (segment) =>
+          !segment.trim() ||
+          segment === "." ||
+          segment === ".." ||
+          /[\r\n\u0000]/.test(segment),
+      )
+    ) {
+      return toolError("The script path must be a safe dot-notation instance path.");
+    }
+    const readSource = async (): Promise<string | null> => {
+      const result = await toolExecutor.callTool(readTool.name, {
+        studio_id: studioId,
+        script_path: path,
+      });
+      return textFromResult(result);
+    };
+    const before = await readSource();
+    if (before === null) return toolError("Studio could not read the target script source.");
+    if (before.length > MAX_SCRIPT_REVIEW_SOURCE_LENGTH) {
+      return toolError("The current script source exceeds the 250,000-character review limit.");
+    }
+    if (before === newSource) return toolError("The proposed source is identical to the current script.");
+
+    const reviewKey = `${studioId}\0${path}`;
+    if (pendingScriptApprovals.has(reviewKey)) {
+      return toolError("A review for this Studio script is already pending.");
+    }
+    if (pendingScriptApprovals.size >= MAX_PENDING_SCRIPT_REVIEWS) {
+      return toolError("The script review queue is full. Resolve a pending review first.");
+    }
+    const review: PendingScriptReview = {
+      id: randomUUID(),
+      studioId,
+      path,
+      summary,
+      diff: sourceDiff(before, newSource),
+      before,
+      after: newSource,
+      createdAt: Date.now(),
+    };
+    const approved = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (decision: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pendingScriptApprovals.delete(reviewKey);
+        resolve(decision);
+      };
+      const timer = setTimeout(() => finish(false), ASSET_APPROVAL_TIMEOUT_MS);
+      pendingScriptApprovals.set(reviewKey, { review, finish });
+    });
+    const reviewReceipt = {
+      type: "script_change",
+      reviewId: review.id,
+      studioId,
+      path,
+      decision: approved ? "approved" : "declined_or_expired",
+      recordedAt: Date.now(),
+    };
+    const reviewMetadata = { bloxbotReview: reviewReceipt };
+    if (!approved) {
+      return toolError("The script change was declined or the review timed out.", reviewMetadata);
+    }
+
+    const current = await readSource();
+    if (current !== before) {
+      return toolError(
+        "The script changed after review. No edit was applied; create a fresh preview.",
+        reviewMetadata,
+      );
+    }
+    if (workflowPlans.get(studioId) !== plan) {
+      return toolError(
+        "The build plan changed during review. Refresh the plan and preview again.",
+        reviewMetadata,
+      );
+    }
+    if (plan.tasks.find((task) => task.id === activeTask.id)?.status !== "in_progress") {
+      return toolError(
+        "The build task changed during review. No script edit was applied; inspect the plan and preview again.",
+        reviewMetadata,
+      );
+    }
+    try {
+      await invalidateBuildChecks(plan);
+    } catch (cause) {
+      return toolError(
+        `Could not invalidate previous check results; no script edit was applied. ${cause instanceof Error ? cause.message : String(cause)}`,
+        reviewMetadata,
+      );
+    }
+    const pathExpression = `{${segments.map(luauString).join(", ")}}`;
+    const code = [
+      "local target = game",
+      `for _, name in ipairs(${pathExpression}) do`,
+      "  local match = nil",
+      "  for _, child in ipairs(target:GetChildren()) do",
+      '    if child.Name == name then if match then error("Script path is ambiguous") end; match = child end',
+      "  end",
+      '  if not match then error("Script target no longer exists") end',
+      "  target = match",
+      "end",
+      'if not target:IsA("LuaSourceContainer") then error("Target is no longer a script") end',
+      `if target.Source ~= ${luauString(before)} then error("Script changed after review") end`,
+      `target.Source = ${luauString(newSource)}`,
+      'return "Script source updated"',
+    ].join("\n");
+    const applied = await toolExecutor.callTool(executeTool.name, {
+      studio_id: studioId,
+      datamodel_type: "Edit",
+      code,
+    });
+    if (applied.isError) {
+      return toolError(
+        errorTextFromResult(applied) ?? "Studio rejected the approved script edit.",
+        reviewMetadata,
+      );
+    }
+    const verified = await readSource();
+    if (verified !== newSource) {
+      return toolError(
+        "Studio did not confirm the approved source. The edit may need manual inspection.",
+        reviewMetadata,
+      );
+    }
+    const changeId = randomUUID();
+    scriptChanges.set(changeId, { id: changeId, studioId, path, before, after: newSource });
+    while (scriptChanges.size > MAX_TIMELINE_SNAPSHOTS) {
+      const oldestId = scriptChanges.keys().next().value;
+      if (typeof oldestId !== "string") break;
+      scriptChanges.delete(oldestId);
+    }
+    return toolJson(
+      {
+        status: "applied_and_verified",
+        studioId,
+        path,
+        rollbackId: changeId,
+        rollbackAvailable: true,
+        verifiedSourceLength: newSource.length,
+        requiredChecks: plan.requiredChecks,
+        review: reviewReceipt,
+        note: "Source equality was verified. Behavioral checks have not been run.",
+      },
+      {
+        bloxbotTimeline: {
+          id: changeId,
+          action: "modified",
+          path,
+          timestamp: Date.now(),
+          rollbackAvailable: true,
+        },
+        ...reviewMetadata,
+      },
+    );
+  };
+
+  const callWorkflowPlanTool = async (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> =>
+    trackToolCall(name, args, async () => {
+      try {
+        if (name === RECORD_BUILD_PLAN_TOOL_NAME) {
+          const parsed = validateBuildPlanInput(args);
+          const plan: BuildPlan = { ...parsed, checkResults: [], updatedAt: Date.now() };
+          const previousPlans = cloneBuildPlans();
+          workflowPlans.set(plan.studioId, plan);
+          while (workflowPlans.size > MAX_BUILD_PLANS) {
+            const oldest = [...workflowPlans.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
+            if (!oldest) break;
+            workflowPlans.delete(oldest.studioId);
+          }
+          try {
+            await persistCurrentBuildPlans();
+          } catch (cause) {
+            restoreBuildPlans(previousPlans);
+            throw cause;
+          }
+          return toolJson({ status: "recorded", projectKey: plan.projectKey, taskCount: plan.tasks.length });
+        }
+        const studioId = getStudioId(args);
+        if (
+          !studioId ||
+          typeof args.task_id !== "string" ||
+          (args.status !== "pending" && args.status !== "in_progress" && args.status !== "completed")
+        ) {
+          return toolError("Studio ID, task ID, and a valid task status are required.");
+        }
+        const plan = workflowPlans.get(studioId);
+        const task = plan?.tasks.find((candidate) => candidate.id === args.task_id);
+        if (!plan || !task) return toolError("The task is not part of a recorded build plan.");
+        const taskIndex = plan.tasks.indexOf(task);
+        if (
+          args.status === "in_progress" &&
+          plan.tasks.some((candidate, index) => index !== taskIndex && candidate.status === "in_progress")
+        ) {
+          return toolError("Only one build task can be in progress at a time.");
+        }
+        if (
+          args.status !== "pending" &&
+          plan.tasks.slice(0, taskIndex).some((previous) => previous.status !== "completed")
+        ) {
+          return toolError("Build tasks must be started and completed in the recorded plan order.");
+        }
+        if (
+          (args.status === "pending" || args.status === "in_progress") &&
+          plan.tasks
+            .slice(taskIndex + 1)
+            .some((next) => next.status !== "pending")
+        ) {
+          return toolError("An active or completed later task prevents changing this earlier task.");
+        }
+        if (
+          args.status === "completed" &&
+          taskIndex === plan.tasks.length - 1 &&
+          plan.requiredChecks.some(
+            (checkId) =>
+              !plan.checkResults.some(
+                (result) => result.checkId === checkId && result.status === "pass",
+              ),
+          )
+        ) {
+          return toolError(
+            "The final build task is blocked until every required check has a recorded Pass result.",
+          );
+        }
+        const previousPlans = cloneBuildPlans();
+        const previousStatus = task.status;
+        const previousUpdatedAt = plan.updatedAt;
+        task.status = args.status;
+        plan.updatedAt = Date.now();
+        try {
+          await persistCurrentBuildPlans();
+        } catch (cause) {
+          task.status = previousStatus;
+          plan.updatedAt = previousUpdatedAt;
+          restoreBuildPlans(previousPlans);
+          throw cause;
+        }
+        return toolJson({ status: "updated", taskId: task.id, taskStatus: task.status });
+      } catch (cause) {
+        return toolError(cause instanceof Error ? cause.message : "Workflow plan update failed.");
+      }
+    });
+
+  const callRunBuildCheckTool = async (
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> => {
+    const studioId = getStudioId(args);
+    const checkId = args.check_id;
+    const requestedToolName = args.tool_name;
+    const toolArguments = args.tool_arguments;
+    if (
+      !studioId ||
+      typeof checkId !== "string" ||
+      !checkId.trim() ||
+      checkId.length > 256 ||
+      typeof requestedToolName !== "string" ||
+      !requestedToolName.trim() ||
+      requestedToolName.length > 256 ||
+      !isRecord(toolArguments) ||
+      JSON.stringify(toolArguments).length > 500_000
+    ) {
+      return toolError("Studio ID, check ID, tool name, and tool arguments are required.");
+    }
+    const plan = workflowPlans.get(studioId);
+    if (!plan || !plan.requiredChecks.includes(checkId)) {
+      return toolError("The check ID is not part of this Studio build plan.");
+    }
+    const readOnlyTools = new Set([
+      "get_studio_state",
+      "get_console_output",
+      "screen_capture",
+      "script_read",
+      "script_search",
+      "script_grep",
+      "search_game_tree",
+      "inspect_instance",
+    ]);
+    let result: CallToolResult;
+    let sourceToolName: string = requestedToolName;
+    if (requestedToolName === LUAU_DIAGNOSTICS_TOOL_NAME) {
+      if (
+        (toolArguments.studio_id !== undefined && toolArguments.studio_id !== studioId) ||
+        !Array.isArray(toolArguments.scripts) ||
+        toolArguments.scripts.length < 1 ||
+        toolArguments.scripts.length > 40
+      ) {
+        return toolError(
+          "A Luau check must name 1 to 40 live script paths and target the recorded Studio.",
+        );
+      }
+      let availableTools: Tool[] = [];
+      let discoveryError: string | null = null;
+      try {
+        availableTools = await listStudioToolsForSession();
+      } catch (cause) {
+        discoveryError =
+          cause instanceof Error ? cause.message : "Studio capability discovery failed.";
+      }
+      const readTool = availableTools.find((tool) => isToolName(tool.name, "script_read"));
+      if (discoveryError || !readTool) {
+        result = toolJson({
+          status: "not_testable",
+          note: discoveryError
+            ? `Studio capability discovery failed; no scripts were read. ${discoveryError}`
+            : "Studio does not advertise script_read; no live source was analyzed.",
+        });
+      } else {
+        const liveScripts: Array<{ path: string; source: string }> = [];
+        let readFailure: CallToolResult | null = null;
+        for (const [index, entry] of toolArguments.scripts.entries()) {
+          if (
+            !isRecord(entry) ||
+            typeof entry.path !== "string" ||
+            !entry.path.trim() ||
+            entry.path.length > 2048 ||
+            /[\r\n]/.test(entry.path) ||
+            entry.path.split(".").some((segment) => !segment || segment === "..")
+          ) {
+            readFailure = toolError(`scripts[${index}] must provide a safe live dot-notation path.`);
+            break;
+          }
+          const readArgs = { studio_id: studioId, script_path: entry.path };
+          let sourceResult: CallToolResult;
+          try {
+            sourceResult = await trackToolCall(readTool.name, readArgs, () =>
+              toolExecutor.callTool(readTool.name, readArgs),
+            );
+          } catch (cause) {
+            sourceResult = toolJson({
+              status: "not_testable",
+              note: `Could not read ${entry.path}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            });
+          }
+          const source = sourceResult.isError === true ? null : textFromResult(sourceResult);
+          if (source === null) {
+            readFailure = toolJson({
+              status: "not_testable",
+              note: `Studio did not return source for ${entry.path}; the Luau check was not run.`,
+            });
+            break;
+          }
+          liveScripts.push({ path: entry.path, source });
+        }
+        if (readFailure) {
+          result = readFailure;
+        } else {
+          const analysisArguments: Record<string, unknown> = {
+            ...toolArguments,
+            scripts: liveScripts,
+          };
+          delete analysisArguments.studio_id;
+          result = await trackToolCall(requestedToolName, analysisArguments, () =>
+            analyzeLuauDiagnosticsTool(analysisArguments),
+          );
+        }
+      }
+    } else if (readOnlyTools.has(requestedToolName)) {
+      if (toolArguments.studio_id !== studioId) {
+        return toolError(
+          "Build-check tool arguments must target the exact Studio saved in the plan.",
+        );
+      }
+      let availableTools: Tool[];
+      let discoveryError: string | null = null;
+      try {
+        availableTools = await listStudioToolsForSession();
+      } catch (cause) {
+        discoveryError =
+          cause instanceof Error ? cause.message : "Studio capability discovery failed.";
+        availableTools = [];
+      }
+      const tool = availableTools.find((candidate) =>
+        isToolName(candidate.name, requestedToolName),
+      );
+      if (!tool) {
+        result = toolJson({
+          status: "not_testable",
+          note: discoveryError
+            ? `Studio capability discovery failed; no check was run. ${discoveryError}`
+            : `Studio does not currently advertise ${requestedToolName}; no check was run.`,
+        });
+      } else {
+        sourceToolName = tool.name;
+        try {
+          result = await trackToolCall(sourceToolName, toolArguments, () =>
+            toolExecutor.callTool(sourceToolName, toolArguments),
+          );
+        } catch (cause) {
+          result = toolJson({
+            status: "not_testable",
+            note: `The check tool could not complete. ${cause instanceof Error ? cause.message : String(cause)}`,
+          });
+        }
+      }
+    } else {
+      result = toolJson({
+        status: "not_testable",
+        note: `${requestedToolName} is not an allowed build-check tool; no operation was run.`,
+      });
+    }
+
+    const status =
+      requestedToolName === LUAU_DIAGNOSTICS_TOOL_NAME
+        ? classifyBuildCheckResult(requestedToolName, result)
+        : "not_testable";
+    const evidence = sanitizeLogOutput(textFromResult(result) ?? "").slice(0, 4_000);
+    const checkResult: BuildCheckResult = {
+      checkId,
+      toolName: sourceToolName,
+      status,
+      evidence: evidence || "The tool returned no text evidence.",
+      recordedAt: Date.now(),
+    };
+    const previousPlans = cloneBuildPlans();
+    plan.checkResults = [
+      ...plan.checkResults.filter((existing) => existing.checkId !== checkId),
+      checkResult,
+    ];
+    if (status !== "pass") {
+      const finalTask = plan.tasks.at(-1);
+      if (finalTask?.status === "completed") finalTask.status = "in_progress";
+    }
+    plan.updatedAt = checkResult.recordedAt;
+    try {
+      await persistCurrentBuildPlans();
+    } catch (cause) {
+      restoreBuildPlans(previousPlans);
+      return toolError(
+        cause instanceof Error ? `Couldn't save build-check evidence: ${cause.message}` : "Couldn't save build-check evidence.",
+      );
+    }
+    return toolJson({
+      checkId,
+      toolName: sourceToolName,
+      status,
+      evidence: checkResult.evidence,
+      recordedAt: checkResult.recordedAt,
+      note:
+        status === "pass"
+          ? "This check produced an explicit clean Luau analyzer result with Roblox types configured."
+          : status === "fail"
+            ? "The check produced an analyzer failure or diagnostics."
+            : "No supported structured result established a Pass outcome.",
+    });
+  };
+  const callLiveLuauImpactAnalysis = async (
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> => {
+    const studioId = getStudioId(args);
+    if (
+      !studioId ||
+      args.studio_id !== studioId ||
+      !Array.isArray(args.scripts) ||
+      args.scripts.length < 1 ||
+      args.scripts.length > 40
+    ) {
+      return toolError("A Studio ID and 1 to 40 live script paths are required.");
+    }
+
+    let availableTools: Tool[];
+    try {
+      availableTools = await listStudioToolsForSession();
+    } catch (cause) {
+      return toolJson({
+        status: "not_testable",
+        note: `Studio capability discovery failed; no scripts were read. ${cause instanceof Error ? cause.message : String(cause)}`,
+      });
+    }
+    const readTool = availableTools.find((tool) => isToolName(tool.name, "script_read"));
+    if (!readTool) {
+      return toolJson({
+        status: "not_testable",
+        note: "Studio does not advertise script_read; no live source was analyzed.",
+      });
+    }
+
+    const liveScripts: Array<{ path: string; source: string }> = [];
+    for (const [index, entry] of args.scripts.entries()) {
+      if (
+        !isRecord(entry) ||
+        Object.keys(entry).some((key) => key !== "path") ||
+        typeof entry.path !== "string" ||
+        !entry.path.trim() ||
+        entry.path.length > 2048 ||
+        /[\r\n]/.test(entry.path) ||
+        entry.path.split(".").some((segment) => !segment || segment === "..")
+      ) {
+        return toolError(`scripts[${index}] must provide only a safe live dot-notation path.`);
+      }
+      const readArgs = { studio_id: studioId, script_path: entry.path };
+      let sourceResult: CallToolResult;
+      try {
+        sourceResult = await trackToolCall(readTool.name, readArgs, () =>
+          toolExecutor.callTool(readTool.name, readArgs),
+        );
+      } catch (cause) {
+        return toolJson({
+          status: "not_testable",
+          note: `Could not read ${entry.path}; analysis was not run. ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+      }
+      const source = sourceResult.isError === true ? null : textFromResult(sourceResult);
+      if (source === null) {
+        return toolJson({
+          status: "not_testable",
+          note: `Studio did not return source for ${entry.path}; analysis was not run.`,
+        });
+      }
+      liveScripts.push({ path: entry.path, source });
+    }
+
+    const analysisArgs: Record<string, unknown> = {
+      scripts: liveScripts,
+      ...(args.focus_paths === undefined ? {} : { focus_paths: args.focus_paths }),
+    };
+    return analyzeLuauImpactTool(analysisArgs);
+  };
+
   const listStudioToolsForSession = async (): Promise<Tool[]> => {
     try {
       return [...(await toolExecutor.listTools()).tools];
@@ -1011,7 +1995,13 @@ export async function startStudioMcpBroker(
       (tool) =>
         tool.name !== VISUAL_PRODUCTION_PLANNING_TOOL_NAME &&
         tool.name !== VISUAL_GAME_PRODUCTION_WORKFLOW_TOOL_NAME &&
-        tool.name !== VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
+        tool.name !== VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME &&
+        tool.name !== RECORD_BUILD_PLAN_TOOL_NAME &&
+        tool.name !== UPDATE_BUILD_TASK_TOOL_NAME &&
+        tool.name !== RUN_BUILD_CHECK_TOOL_NAME &&
+        tool.name !== PREVIEW_SCRIPT_CHANGE_TOOL_NAME &&
+        tool.name !== LUAU_IMPACT_ANALYSIS_TOOL_NAME &&
+        tool.name !== LUAU_DIAGNOSTICS_TOOL_NAME,
     );
     const names = new Set(tools.map((tool) => tool.name));
     if (!names.has(VISUAL_SCENE_PLANNING_TOOL_NAME)) tools.push(visualScenePlanningTool);
@@ -1022,6 +2012,12 @@ export async function startStudioMcpBroker(
     if (!names.has(ADVANCED_3D_MODELING_TOOL_NAME)) tools.push(advanced3DModelingTool);
     if (!names.has(MODEL_GEOMETRY_VALIDATION_TOOL_NAME)) tools.push(modelGeometryValidationTool);
     if (!names.has(ASSET_SCRIPT_INSPECTION_TOOL_NAME)) tools.push(assetScriptInspectionTool);
+    if (!names.has(LUAU_IMPACT_ANALYSIS_TOOL_NAME)) tools.push(luauImpactAnalysisTool);
+    if (!names.has(LUAU_DIAGNOSTICS_TOOL_NAME)) tools.push(luauDiagnosticsTool);
+    if (!names.has(RECORD_BUILD_PLAN_TOOL_NAME)) tools.push(recordBuildPlanTool);
+    if (!names.has(UPDATE_BUILD_TASK_TOOL_NAME)) tools.push(updateBuildTaskTool);
+    if (!names.has(RUN_BUILD_CHECK_TOOL_NAME)) tools.push(runBuildCheckTool);
+    if (!names.has(PREVIEW_SCRIPT_CHANGE_TOOL_NAME)) tools.push(previewScriptChangeTool);
     if (!names.has(VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME)) {
       tools.push(visualPerformanceAnalysisTool);
     }
@@ -1139,6 +2135,20 @@ export async function startStudioMcpBroker(
     });
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (
+        request.params.name === RECORD_BUILD_PLAN_TOOL_NAME ||
+        request.params.name === UPDATE_BUILD_TASK_TOOL_NAME
+      ) {
+        return callWorkflowPlanTool(request.params.name, request.params.arguments ?? {});
+      }
+      if (request.params.name === RUN_BUILD_CHECK_TOOL_NAME) {
+        const args = request.params.arguments ?? {};
+        return trackToolCall(request.params.name, args, () => callRunBuildCheckTool(args));
+      }
+      if (request.params.name === PREVIEW_SCRIPT_CHANGE_TOOL_NAME) {
+        const args = request.params.arguments ?? {};
+        return trackToolCall(request.params.name, args, () => callStagedScriptChange(args));
+      }
+      if (
         request.params.name === blenderAssetGenerationTool.name ||
         request.params.name === blenderAssetTaskStatusTool.name
       ) {
@@ -1185,14 +2195,37 @@ export async function startStudioMcpBroker(
       if (request.params.name === ASSET_SCRIPT_INSPECTION_TOOL_NAME) {
         return inspectAssetScriptsTool(request.params.arguments ?? {});
       }
+      if (request.params.name === LUAU_IMPACT_ANALYSIS_TOOL_NAME) {
+        const args = request.params.arguments ?? {};
+        return trackToolCall(request.params.name, args, () => callLiveLuauImpactAnalysis(args));
+      }
+      if (request.params.name === LUAU_DIAGNOSTICS_TOOL_NAME) {
+        return analyzeLuauDiagnosticsTool(request.params.arguments ?? {});
+      }
       if (request.params.name === VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME) {
         const args = request.params.arguments ?? {};
         const tools = await listStudioToolsForSession();
-        return trackToolCall(request.params.name, args, () =>
-          analyzeVisualPerformance(args, tools, (toolName, toolArgs) =>
-            toolExecutor.callTool(toolName, toolArgs),
-          ),
-        );
+        const studioId = typeof args.studio_id === "string" ? args.studio_id : "";
+        const scopePath = typeof args.scope_path === "string" ? args.scope_path : "Workspace";
+        const snapshotKey = `${studioId}\0${scopePath}`;
+        return trackToolCall(request.params.name, args, async () => {
+          const result = await analyzeVisualPerformance(
+            args,
+            tools,
+            (toolName, toolArgs) => toolExecutor.callTool(toolName, toolArgs),
+            performanceSnapshots.get(snapshotKey),
+          );
+          const snapshot = performanceSnapshotFromResult(studioId, result);
+          if (snapshot) {
+            performanceSnapshots.set(snapshotKey, snapshot);
+            while (performanceSnapshots.size > 100) {
+              const oldestKey = performanceSnapshots.keys().next().value;
+              if (typeof oldestKey !== "string") break;
+              performanceSnapshots.delete(oldestKey);
+            }
+          }
+          return result;
+        });
       }
       const result = await trackedCallTool(request.params.name, request.params.arguments ?? {});
       if (result.isError !== true) return result;
@@ -1293,6 +2326,8 @@ export async function startStudioMcpBroker(
           const pathExpression = `{${pathSegments.map(luauString).join(", ")}}`;
           const sourceExpression = luauString(change.before);
           const expectedExpression = luauString(change.after);
+          const plan = workflowPlans.get(studioId);
+          if (plan) await invalidateBuildChecks(plan);
           const script = [
             "local target = game",
             `for _, name in ipairs(${pathExpression}) do`,
@@ -1331,6 +2366,59 @@ export async function startStudioMcpBroker(
             cause,
           }),
       }),
+    editExplorerObject: (studioId, edit) =>
+      Effect.tryPromise({
+        try: () =>
+          applyExplorerObjectEdit(
+            (name, args, options) => trackedCallTool(name, args, options, true),
+            studioId,
+            edit,
+          ),
+        catch: (cause) =>
+          new StudioMcpBrokerError({
+            message: cause instanceof Error ? cause.message : "The Explorer edit failed.",
+            cause,
+          }),
+      }),
+    rollbackExplorerObject: (studioId, edit, snapshot) =>
+      Effect.tryPromise({
+        try: () =>
+          applyExplorerObjectRollback(
+            (name, args, options) => trackedCallTool(name, args, options, true),
+            studioId,
+            edit,
+            snapshot,
+          ),
+        catch: (cause) =>
+          new StudioMcpBrokerError({
+            message: cause instanceof Error ? cause.message : "The Explorer rollback failed.",
+            cause,
+          }),
+      }),
+    decideAssetInsertion: (studioId, assetId, approved) =>
+      Effect.sync(() => {
+        const approval = pendingAssetApprovals.get(`${studioId}\0${assetId}`);
+        if (!approval) return false;
+        approval.finish(approved);
+        return true;
+      }),
+    listPendingScriptReviews: (studioId) =>
+      Effect.sync(() =>
+        [...pendingScriptApprovals.values()]
+          .map(({ review }) => review)
+          .filter((review) => review.studioId === studioId)
+          .sort((a, b) => a.createdAt - b.createdAt),
+      ),
+    decideScriptChangeReview: (studioId, reviewId, approved) =>
+      Effect.sync(() => {
+        const approval = [...pendingScriptApprovals.values()].find(
+          ({ review }) => review.studioId === studioId && review.id === reviewId,
+        );
+        if (!approval) return false;
+        approval.finish(approved);
+        return true;
+      }),
+    getBuildPlan: (studioId) => Effect.sync(() => workflowPlans.get(studioId) ?? null),
     status: Effect.sync(() => upstream.status?.() ?? { state: "connected" }),
     serverGeneration: Effect.sync(
       () => upstream.serverGeneration?.() ?? 0,
@@ -1344,7 +2432,13 @@ export async function startStudioMcpBroker(
       [...toolCalls.values()].sort((a, b) => b.startedAt - a.startedAt),
     ),
     close: async () => {
+      await planPersistQueue;
       scriptChanges.clear();
+      performanceSnapshots.clear();
+      for (const approval of pendingAssetApprovals.values()) approval.finish(false);
+      pendingAssetApprovals.clear();
+      for (const approval of pendingScriptApprovals.values()) approval.finish(false);
+      pendingScriptApprovals.clear();
       toolCalls.clear();
       for (const { server } of sessions.values()) await server.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -1356,6 +2450,7 @@ export async function startStudioMcpBroker(
 
 export interface StudioMcpBrokerOptions {
   workspace: string;
+  workflowFilePath?: string;
   platform?: NodeJS.Platform;
   localAppData?: string;
   comSpec?: string;
@@ -1399,6 +2494,7 @@ export function makeStudioMcpBrokerLayer(options: StudioMcpBrokerOptions) {
               connection,
               options.localBlenderAssetTasks,
               options.liveBlenderMcp,
+              options.workflowFilePath,
             ),
           catch: (cause) =>
             new StudioMcpBrokerError({ message: "Failed to start Studio MCP broker", cause }),

@@ -500,6 +500,12 @@ export const KNOWN_STUDIO_TOOLS: Readonly<Record<string, KnownToolDefinition>> =
     description: "Send mouse input during playtests.",
     contextRequirements: { requiresStudioId: true },
   },
+  save_place: {
+    category: "studio",
+    description:
+      "Save the open place as a new Roblox place version or back to its local file without publishing.",
+    contextRequirements: { requiresStudioId: true },
+  },
 
   // Asset discovery
   search_asset: {
@@ -559,6 +565,12 @@ export const KNOWN_STUDIO_TOOLS: Readonly<Record<string, KnownToolDefinition>> =
     description: "Wait for an asynchronous generation job.",
     contextRequirements: { requiresStudioId: true },
   },
+  generate_animation: {
+    category: "character",
+    description:
+      "Generate an R15 animation from a text prompt or convert an R6 animation asset to R15.",
+    contextRequirements: { requiresStudioId: true },
+  },
 
   // Character generation
   generate_avatar: {
@@ -603,6 +615,12 @@ export const KNOWN_STUDIO_TOOLS: Readonly<Record<string, KnownToolDefinition>> =
   open_cloud_invoke: {
     category: "open_cloud",
     description: "Invoke an Open Cloud API through Studio.",
+    contextRequirements: { requiresStudioId: false },
+  },
+  submit_feedback: {
+    category: "other",
+    description:
+      "Send feedback to Roblox about Studio MCP tool failures, missing capabilities, or workflow friction.",
     contextRequirements: { requiresStudioId: false },
   },
 };

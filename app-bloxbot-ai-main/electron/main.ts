@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { rename, readFile, rm, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +22,8 @@ import {
   ExplorerEditSchema,
   ExplorerNodeDetailsSchema,
   ExplorerSyncRequestSchema,
+  type ExplorerEdit,
+  type ExplorerEditUndoSnapshot,
 } from "../src/lib/explorer";
 import {
   StudioTargetDiscoverySchema,
@@ -33,7 +36,6 @@ import { findInstructionFiles, readInstructions, saveInstructions } from "./inst
 import {
   type CallStudioTool,
   discoverStudioTargets,
-  editExplorerObject,
   inspectExplorerNode,
   selectStudioTarget,
 } from "./studioQueries";
@@ -48,10 +50,12 @@ import { AssetManagerService } from "./services/AssetManager";
 import { managedGlbPreviewError } from "./services/assetPreviewValidation";
 import { runRobloxRuntimeTest } from "./studioIntegrationTest";
 import { createVisualEngineReportCollector } from "./visualEngine";
+import { LuauKnowledgeService } from "./services/luauKnowledge";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
 const defaultConfig: AppConfig = DEFAULT_APP_CONFIG;
 const configMutex = Effect.unsafeMakeSemaphore(1);
+const MAX_EXPLORER_ROLLBACKS = 50;
 
 function configPath(): string {
   return join(app.getPath("userData"), "bloxbot-store.json");
@@ -116,9 +120,13 @@ const assetManager = new AssetManagerService({
   isPackaged: app.isPackaged,
   userDataDirectory: app.getPath("userData"),
 });
+const luauKnowledge = new LuauKnowledgeService({
+  cacheFilePath: join(app.getPath("userData"), "luau-upstream-knowledge.md"),
+});
 const liveBlenderMcp = new BlenderMcpBridge();
 const studioMcpBrokerLayer = makeStudioMcpBrokerLayer({
   workspace: join(app.getPath("home"), "BloxBot"),
+  workflowFilePath: join(app.getPath("userData"), "studio-production-workflows.json"),
   localAppData: process.env.LOCALAPPDATA,
   comSpec: process.env.ComSpec,
   systemRoot: process.env.SystemRoot,
@@ -156,10 +164,23 @@ const openCodeRuntime = ManagedRuntime.make(
       binaryCacheDirectory: openCodeBinaryDirectory,
       workspace: join(app.getPath("home"), "BloxBot"),
       loadSystemPrompt: () =>
-        loadConfig.pipe(
-          Effect.map((config) => config.systemPrompt),
-          Effect.catchAll(() => Effect.succeed(null)),
-        ),
+        Effect.gen(function* () {
+          const systemPrompt = yield* loadConfig.pipe(
+            Effect.map((config) => config.systemPrompt),
+            Effect.catchAll(() => Effect.succeed(null)),
+          );
+          const knowledge = yield* Effect.tryPromise({
+            try: () => luauKnowledge.getKnowledge(),
+            catch: (cause) =>
+              new DesktopMainError({ message: "Failed to load official Luau knowledge", cause }),
+          }).pipe(
+            Effect.catchAll((error) => {
+              reportMainError("luau_knowledge_load", error);
+              return Effect.succeed(null);
+            }),
+          );
+          return [systemPrompt, knowledge].filter(Boolean).join("\n\n");
+        }),
       onStartupProgress: (progress: OpenCodeStartupProgress) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send(channels.openCodeStartupProgress, progress);
@@ -278,6 +299,14 @@ const queryStudio = <A>(query: (callTool: CallStudioTool) => Promise<A>) =>
   );
 
 const registerIpcHandlers = Effect.sync(() => {
+  const explorerRollbacks = new Map<
+    string,
+    {
+      studioId: string;
+      edit: ExplorerEdit;
+      snapshot: ExplorerEditUndoSnapshot;
+    }
+  >();
   ipcMain.on(channels.mainErrorReady, (event) => mainErrorReporter.attach(event.sender));
   ipcMain.handle(channels.getAdaptiveSystemReport, () =>
     runMain(
@@ -520,13 +549,46 @@ const registerIpcHandlers = Effect.sync(() => {
     }),
   );
   ipcMain.handle(channels.editExplorerObject, (_event, studioId: unknown, edit: unknown) =>
-    queryStudio(async (callTool) =>
-      editExplorerObject(
-        callTool,
-        await Schema.decodeUnknownPromise(StudioKeySchema)(studioId),
-        await Schema.decodeUnknownPromise(ExplorerEditSchema)(edit),
-      ),
+    openCodeRuntime.runPromise(
+      Effect.gen(function* () {
+        const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+        const request = yield* Schema.decodeUnknown(ExplorerEditSchema)(edit);
+        const broker = yield* StudioMcpBroker;
+        const result = yield* broker.editExplorerObject(id, request);
+        if (!result.undoSnapshot) return result;
+        const rollbackId = randomUUID();
+        explorerRollbacks.set(rollbackId, {
+          studioId: id,
+          edit: request,
+          snapshot: result.undoSnapshot,
+        });
+        while (explorerRollbacks.size > MAX_EXPLORER_ROLLBACKS) {
+          const oldestId = explorerRollbacks.keys().next().value;
+          if (typeof oldestId !== "string") break;
+          explorerRollbacks.delete(oldestId);
+        }
+        return { ...result, rollbackId };
+      }),
     ),
+  );
+  ipcMain.handle(
+    channels.rollbackStudioExplorerEdit,
+    (_event, studioId: unknown, changeId: unknown) =>
+      openCodeRuntime.runPromise(
+        Effect.gen(function* () {
+          const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+          const rollbackId = yield* Schema.decodeUnknown(
+            Schema.String.pipe(Schema.minLength(1), Schema.maxLength(128)),
+          )(changeId);
+          const change = explorerRollbacks.get(rollbackId);
+          if (!change || change.studioId !== id) {
+            throw new Error("This Explorer change is no longer available for rollback.");
+          }
+          const broker = yield* StudioMcpBroker;
+          yield* broker.rollbackExplorerObject(id, change.edit, change.snapshot);
+          explorerRollbacks.delete(rollbackId);
+        }),
+      ),
   );
   ipcMain.handle(
     channels.rollbackStudioScriptChange,
@@ -539,6 +601,78 @@ const registerIpcHandlers = Effect.sync(() => {
           )(changeId);
           const broker = yield* StudioMcpBroker;
           yield* broker.rollbackScriptChange(id, change);
+        }),
+      ),
+  );
+  ipcMain.handle(
+      channels.decideStudioAssetInsertion,
+      (_event, studioId: unknown, assetId: unknown, approved: unknown) =>
+        openCodeRuntime.runPromise(
+          Effect.gen(function* () {
+            const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+            if (typeof assetId !== "string" || !/^[1-9]\d{0,19}$/.test(assetId)) {
+              throw new DesktopMainError({ message: "Asset ID must be a positive numeric Roblox ID." });
+            }
+            if (typeof approved !== "boolean") {
+              throw new DesktopMainError({ message: "Asset insertion decision must be explicit." });
+            }
+            const broker = yield* StudioMcpBroker;
+            return yield* broker.decideAssetInsertion(id, assetId, approved);
+          }),
+        ),
+  );
+  ipcMain.handle(channels.listPendingStudioScriptReviews, (_event, studioId: unknown) =>
+    openCodeRuntime.runPromise(
+      Effect.gen(function* () {
+        const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+        const broker = yield* StudioMcpBroker;
+        const reviews = yield* broker.listPendingScriptReviews(id);
+        return reviews.map(({ id: reviewId, studioId: targetId, path, summary, diff, createdAt }) => ({
+          id: reviewId,
+          studioId: targetId,
+          path,
+          summary,
+          diff,
+          createdAt,
+        }));
+      }),
+    ),
+  );
+  ipcMain.handle(channels.getStudioBuildPlan, (_event, studioId: unknown) =>
+    openCodeRuntime.runPromise(
+      Effect.gen(function* () {
+        const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+        const broker = yield* StudioMcpBroker;
+        const plan = yield* broker.getBuildPlan(id);
+        if (!plan) return null;
+        return {
+          projectKey: plan.projectKey,
+          tasks: plan.tasks.map(({ id: taskId, title, status }) => ({
+            id: taskId,
+            title,
+            status,
+          })),
+          requiredChecks: plan.requiredChecks,
+          checkResults: plan.checkResults,
+          updatedAt: plan.updatedAt,
+        };
+      }),
+    ),
+  );
+  ipcMain.handle(
+    channels.decideStudioScriptReview,
+    (_event, studioId: unknown, reviewId: unknown, approved: unknown) =>
+      openCodeRuntime.runPromise(
+        Effect.gen(function* () {
+          const id = yield* Schema.decodeUnknown(StudioKeySchema)(studioId);
+          const decisionId = yield* Schema.decodeUnknown(
+            Schema.String.pipe(Schema.minLength(1), Schema.maxLength(128)),
+          )(reviewId);
+          if (typeof approved !== "boolean") {
+            throw new DesktopMainError({ message: "Script review decision must be explicit." });
+          }
+          const broker = yield* StudioMcpBroker;
+          return yield* broker.decideScriptChangeReview(id, decisionId, approved);
         }),
       ),
   );

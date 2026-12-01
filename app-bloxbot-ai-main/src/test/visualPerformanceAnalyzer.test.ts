@@ -129,6 +129,50 @@ describe("read-only visual performance analyzer", () => {
     expect(result.isError).toBe(true);
   });
 
+  it("compares actual measurements with a same-Studio, same-scope baseline", async () => {
+    const baseline = {
+      studioId: "studio-current",
+      scope: "Workspace.BloxBotStaging",
+      observedAt: "2026-01-01T00:00:00.000Z",
+      metrics: { ...metrics, partCount: 4, enabledParticleEmitterCount: 0 },
+    };
+    const result = await analyzeVisualPerformance(
+      { studio_id: "studio-current", scope_path: "Workspace.BloxBotStaging" },
+      [executeLuau],
+      vi.fn().mockResolvedValue(resultWithMetrics()),
+      baseline,
+    );
+    const content = result.content.find((part) => part.type === "text");
+    if (!content || content.type !== "text") throw new Error("Missing performance report.");
+    expect(JSON.parse(content.text).comparison).toMatchObject({
+      status: "compared",
+      counts: {
+        partCount: { before: 4, after: 6, delta: 2 },
+      },
+      measuredRegressions: [
+        { metric: "partCount", before: 4, after: 6, delta: 2 },
+        { metric: "enabledParticleEmitterCount", before: 0, after: 1, delta: 1 },
+      ],
+    });
+  });
+
+  it("does not compare snapshots from a different Studio or scope", async () => {
+    const result = await analyzeVisualPerformance(
+      { studio_id: "studio-current", scope_path: "Workspace.BloxBotStaging" },
+      [executeLuau],
+      vi.fn().mockResolvedValue(resultWithMetrics()),
+      {
+        studioId: "other-studio",
+        scope: "Workspace.BloxBotStaging",
+        observedAt: "2026-01-01T00:00:00.000Z",
+        metrics,
+      },
+    );
+    const content = result.content.find((part) => part.type === "text");
+    if (!content || content.type !== "text") throw new Error("Missing performance report.");
+    expect(JSON.parse(content.text).comparison.status).toBe("no_comparable_baseline");
+  });
+
   it("uses the broker's own tool name", () => {
     expect(VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME).toBe("bloxbot_analyze_visual_performance");
   });

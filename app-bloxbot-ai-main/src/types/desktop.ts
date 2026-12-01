@@ -362,7 +362,16 @@ export interface DesktopApi {
     request: ExplorerDetailsRequest,
   ): Promise<ExplorerNodeDetails | null>;
   editExplorerObject(studioId: string, edit: ExplorerEdit): Promise<ExplorerEditResult>;
+  rollbackStudioExplorerEdit(studioId: string, changeId: string): Promise<void>;
   rollbackStudioScriptChange(studioId: string, changeId: string): Promise<void>;
+  decideStudioAssetInsertion(
+    studioId: string,
+    assetId: string,
+    approved: boolean,
+  ): Promise<boolean>;
+  listPendingStudioScriptReviews(studioId: string): Promise<readonly StudioScriptChangeReview[]>;
+  decideStudioScriptReview(studioId: string, reviewId: string, approved: boolean): Promise<boolean>;
+  getStudioBuildPlan(studioId: string): Promise<StudioBuildPlan | null>;
   discoverStudioTargets(): Promise<StudioTargetDiscovery>;
   selectStudioTarget(targetKey: string): Promise<StudioTargetSelection>;
   getOpenCodeInfo(): Promise<OpenCodeInfo>;
@@ -393,4 +402,31 @@ export interface DesktopApi {
    * tells the main process the window is ready, which flushes errors buffered until then.
    */
   onMainError(listener: (report: MainErrorReport) => void): () => void;
+}
+
+export interface StudioScriptChangeReview {
+  id: string;
+  studioId: string;
+  path: string;
+  summary: string;
+  diff: string;
+  createdAt: number;
+}
+
+export interface StudioBuildPlan {
+  projectKey: string;
+  tasks: readonly {
+    id: string;
+    title: string;
+    status: "pending" | "in_progress" | "completed";
+  }[];
+  requiredChecks: readonly string[];
+  checkResults: readonly {
+    checkId: string;
+    toolName: string;
+    status: "pass" | "fail" | "not_testable";
+    evidence: string;
+    recordedAt: number;
+  }[];
+  updatedAt: number;
 }

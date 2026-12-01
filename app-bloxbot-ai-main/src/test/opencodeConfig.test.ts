@@ -70,6 +70,15 @@ describe("system prompt", () => {
     const prompt = withVisualDevelopmentInstructions("Keep responses concise.");
     expect(prompt).toContain("Keep responses concise.");
     expect(prompt).toContain(VISUAL_DEVELOPMENT_INSTRUCTIONS);
+    expect(prompt).toContain("LUAU QUALITY");
+    expect(prompt).toContain("DOCUMENTATION RESEARCH");
+    expect(prompt).toContain("TASK PIPELINE ENFORCEMENT");
+    expect(prompt).toContain("LUAU CHANGE IMPACT");
+    expect(prompt).toContain("AUTOMATED STUDIO TESTING");
+    expect(prompt).toContain("CLEAR CREATION BRIEFS");
+    expect(prompt).toContain("MODEL QUALITY GATE");
+    expect(prompt).toContain("CURRENT LUAU AND REAL DIAGNOSTICS");
+    expect(prompt).toContain("PRODUCTION ACCEPTANCE");
     expect(withVisualDevelopmentInstructions(prompt)).toBe(prompt);
   });
 

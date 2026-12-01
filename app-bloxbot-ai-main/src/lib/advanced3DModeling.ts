@@ -201,7 +201,16 @@ export interface ModelValidationReport {
 export interface ObservedModelGeometry {
   expectedDimensions: Vector3;
   observedBounds: Bounds3;
+  expectedPivot?: Vector3;
+  observedPivot?: Vector3;
   componentBounds?: Array<{ id: string; bounds: Bounds3 }>;
+  collisionChecks?: Array<{
+    componentId: string;
+    expected: { canCollide: boolean; canTouch: boolean; canQuery: boolean };
+    observed: { canCollide: boolean; canTouch: boolean; canQuery: boolean };
+  }>;
+  expectedHierarchy?: string[];
+  observedHierarchy?: string[];
   attachmentChecks?: Array<{
     parentId: string;
     childId: string;
@@ -218,6 +227,7 @@ export interface ObservedModelGeometry {
 
 export interface ObservedModelGeometryValidation {
   status: "passed" | "needs_refinement" | "incomplete";
+  productionReadiness: "blocked_visual_review";
   measuredDimensions: Vector3;
   checks: Array<{
     id: string;
@@ -226,6 +236,7 @@ export interface ObservedModelGeometryValidation {
   }>;
   triangleBudgetWarning: string | null;
   visualInspection: "not_performed";
+  visualInspectionRequired: true;
   evidenceCaveat: string;
 }
 
@@ -1345,6 +1356,33 @@ export function validateObservedModelGeometry(
       : "Observed bounds are within the permitted dimensional tolerance.",
   });
 
+  const expectedPivot = observation.expectedPivot;
+  const observedPivot = observation.observedPivot;
+  if (expectedPivot !== undefined && observedPivot !== undefined) {
+    const validPivot = (pivot: Vector3) =>
+      pivot.length === 3 && pivot.every((coordinate) => Number.isFinite(coordinate));
+    if (!validPivot(expectedPivot) || !validPivot(observedPivot)) {
+      throw new TypeError("Expected and observed pivots must contain three finite coordinates.");
+    }
+    const pivotDistance = Math.hypot(
+      ...expectedPivot.map((coordinate, index) => coordinate - observedPivot[index]),
+    );
+    const passed = pivotDistance <= tolerance;
+    checks.push({
+      id: "pivot",
+      status: passed ? "passed" : "failed",
+      message: passed
+        ? "Observed pivot is within tolerance of the expected pivot."
+        : "Observed pivot exceeds the permitted distance from the expected pivot.",
+    });
+  } else {
+    checks.push({
+      id: "pivot",
+      status: "unavailable",
+      message: "Expected and observed pivot coordinates were not both supplied.",
+    });
+  }
+
   if (observation.expectedGroundY !== undefined) {
     const grounded =
       Math.abs(observation.observedBounds.min[1] - observation.expectedGroundY) <= tolerance;
@@ -1385,6 +1423,50 @@ export function validateObservedModelGeometry(
       id: "component-bounds",
       status: "unavailable",
       message: "No component-level bounds were supplied.",
+    });
+  }
+
+  if (observation.collisionChecks && observation.collisionChecks.length > 0) {
+    const mismatches = observation.collisionChecks.filter(
+      ({ expected, observed }) =>
+        expected.canCollide !== observed.canCollide ||
+        expected.canTouch !== observed.canTouch ||
+        expected.canQuery !== observed.canQuery,
+    );
+    checks.push({
+      id: "collision",
+      status: mismatches.length === 0 ? "passed" : "failed",
+      message:
+        mismatches.length === 0
+          ? "Observed collision, touch, and query flags match the supplied intent."
+          : `Collision flags differ from intent for: ${mismatches.map(({ componentId }) => componentId).join(", ")}.`,
+    });
+  } else {
+    checks.push({
+      id: "collision",
+      status: "unavailable",
+      message: "No expected and observed collision flags were supplied.",
+    });
+  }
+
+  if (observation.expectedHierarchy && observation.observedHierarchy) {
+    const expected = new Set(observation.expectedHierarchy);
+    const observed = new Set(observation.observedHierarchy);
+    const missing = [...expected].filter((path) => !observed.has(path));
+    const unexpected = [...observed].filter((path) => !expected.has(path));
+    checks.push({
+      id: "hierarchy",
+      status: missing.length === 0 && unexpected.length === 0 ? "passed" : "failed",
+      message:
+        missing.length === 0 && unexpected.length === 0
+          ? "Observed hierarchy paths match the supplied expected paths."
+          : `Hierarchy mismatch; missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}.`,
+    });
+  } else {
+    checks.push({
+      id: "hierarchy",
+      status: "unavailable",
+      message: "Expected and observed hierarchy paths were not both supplied.",
     });
   }
 
@@ -1494,15 +1576,33 @@ export function validateObservedModelGeometry(
     observation.triangleCount > observation.triangleBudget
       ? `Observed triangle count (${observation.triangleCount}) exceeds the supplied heuristic budget (${observation.triangleBudget}); review before optimizing.`
       : null;
+  if (observation.triangleCount !== undefined && observation.triangleBudget !== undefined) {
+    checks.push({
+      id: "triangle-budget",
+      status: observation.triangleCount <= observation.triangleBudget ? "passed" : "failed",
+      message:
+        observation.triangleCount <= observation.triangleBudget
+          ? "Observed triangle count is within the supplied heuristic budget."
+          : "Observed triangle count exceeds the supplied heuristic budget.",
+    });
+  } else {
+    checks.push({
+      id: "triangle-budget",
+      status: "unavailable",
+      message: "Observed triangle count and heuristic budget were not both supplied.",
+    });
+  }
 
   const failed = checks.some((check) => check.status === "failed");
   const incomplete = checks.some((check) => check.status === "unavailable");
   return {
     status: failed ? "needs_refinement" : incomplete ? "incomplete" : "passed",
+    productionReadiness: "blocked_visual_review",
     measuredDimensions,
     checks,
     triangleBudgetWarning,
     visualInspection: "not_performed",
+    visualInspectionRequired: true,
     evidenceCaveat:
       "The geometry measurements were caller-provided. This validator did not fetch MCP data, inspect a Blender/Studio scene, or perform visual QA.",
   };
@@ -1536,8 +1636,12 @@ export function planAdvanced3DModel(request: ModelPlanningRequest): Advanced3DMo
     preferences,
   );
   const selected = candidates.find((candidate) => candidate.available) ?? null;
-  const promptRequirements = enhanceVisualPrompt(prompt, promptTemplateCategory(category, prompt));
   const parts = makeComponents(category, dimensions, prompt, request.seed ?? 42);
+  const promptRequirements = enhanceVisualPrompt(prompt, promptTemplateCategory(category, prompt), {
+    dimensionsStuds: dimensions,
+    dimensionSource: request.dimensions ? "user" : "estimated",
+    components: parts.map(({ name, purpose }) => ({ name, purpose })),
+  });
   const rootBounds = boundsFromCenterSize([0, dimensions[1] / 2, 0], dimensions);
   const groundAlignment = alignBoundsToGround(rootBounds, {
     position: [0, 0, 0],

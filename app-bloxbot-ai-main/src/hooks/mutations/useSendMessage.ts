@@ -2,29 +2,31 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import posthog from "posthog-js/dist/module.full.no-external.js";
 import { realismBlueprintsForRequest } from "@/blueprints";
 import { useProjectMemory } from "@/hooks/useProjectMemory";
+import { useProviderList } from "@/hooks/useProviders";
 import {
   aiTracer,
   analyticsProperties,
   detailedAnalyticsProperties,
   errorAnalyticsProperties,
 } from "@/lib/analytics";
+import { canSafelyFallbackAfterPromptFailure, rankAutoModels } from "@/lib/autoModelRouting";
 import { gameBlueprintInstruction, shouldRequestGameBlueprint } from "@/lib/gameBlueprint";
 import { offerNotificationsOnce } from "@/lib/notificationOffer";
-import {
-  canSafelyFallbackAfterPromptFailure,
-  rankAutoModels,
-} from "@/lib/autoModelRouting";
-import { AUTO_MODEL_KEY, splitModelKey } from "@/lib/splitModelKey";
 import type { SessionStatus } from "@/lib/opencode/types";
 import { qk } from "@/lib/queryKeys";
+import { AUTO_MODEL_KEY, splitModelKey } from "@/lib/splitModelKey";
 import { recordPromptSent } from "@/lib/starCallout";
 import { useActiveSession } from "@/providers/ActiveSessionProvider";
 import { useOpenCodeClient } from "@/providers/OpenCodeClientProvider";
 import { usePreferences } from "@/providers/PreferencesProvider";
-import { useProviderList } from "@/hooks/useProviders";
 
-const TASK_PIPELINE_CONTEXT =
-  "For a multi-step build or implementation request, maintain an observable task pipeline with the todowrite tool: create a concise ordered checklist of concrete steps (including verification), mark the current step in_progress, and update statuses as work proceeds. Do not create a pipeline for simple questions or one-step requests. Keep completed steps completed, and do not claim a step is done until its relevant work or check succeeds.";
+const TASK_PIPELINE_CONTEXT = [
+  "For every multi-step build, code change, model workflow, or playtest, create an observable task pipeline with todowrite BEFORE the first project-changing or test action. Make a concise, ordered checklist with inspect/impact analysis, plan, implementation, and explicit verification steps as applicable. Before starting a step, mark it in_progress; after each meaningful result, update statuses immediately and keep the current step accurate. Mark a step completed only after its work and required check actually succeed; never mark planned or attempted work complete. Keep completed steps intact, revise the checklist when scope changes, and use only statuses supported by todowrite. If blocked, keep the step open and tell the user why. Before the final response, reconcile every step against observed tool results and leave no stale in_progress step. Do not create a pipeline for simple questions or one-step requests.",
+  "MULTIPLAYER SECURITY: Before implementing or changing gameplay involving remotes, economy, inventory, combat, ownership, permissions, or persistence, inspect both client and server call sites. Keep consequential state authoritative on the server; validate remote argument types, bounds, ownership, permissions, game state, request frequency, and replay/duplicate behavior. Review DataStore ownership, retries/failures, and UpdateAsync semantics. When bloxbot_analyze_luau_impact is listed, use it only on live-read source and treat its security signals as heuristic review prompts, not as a vulnerability verdict or proof of safety. Report what source was inspected and unresolved checks.",
+  "ASSET PROVENANCE: Before any insert_asset call, wait for the user to approve the exact asset ID in the BloxBot asset review card. Summarize the source/scope and only metadata actually returned by search_asset (creator, type, price, tags, description). Quote the license/rights evidence if the result actually includes it; otherwise state that licensing was not verified. Do not substitute BloxBot relevance scores or a Creator Store result for license verification. Never attempt to insert an asset when the approval gate denies or times out.",
+  "OFFICIAL DOC RECEIPTS: For uncertain Roblox API behavior, use the currently advertised http_get tool to consult official Roblox documentation when possible. Cite the exact fetched source URL and a short relevant excerpt in the answer; distinguish official Roblox domains from other sources and say when a fetch failed, was inconclusive, or the tool was unavailable. Never claim research that has no recorded tool result.",
+  "PERFORMANCE COMPARISONS: Only call a performance change a measured regression when comparable before/after Studio observations are available for the same scope. State the actual counts and deltas. Keep heuristic targets separate from measurements; do not infer FPS, draw calls, triangle counts, or texture cost when no verified runtime source returned them.",
+].join("\n\n");
 
 interface SendMessageInput {
   text: string;
@@ -63,7 +65,7 @@ export function useSendMessage(options?: { onError?: (error: Error) => void }) {
         studioTargetReference,
         projectMemoryContext,
         TASK_PIPELINE_CONTEXT,
-        ...(shouldRequestGameBlueprint(text) ? [gameBlueprintInstruction()] : []),
+        ...(shouldRequestGameBlueprint(text) ? [gameBlueprintInstruction(text)] : []),
         realismBlueprintsForRequest(text),
       ]
         .filter((context): context is string => Boolean(context))
@@ -109,10 +111,15 @@ export function useSendMessage(options?: { onError?: (error: Error) => void }) {
             if (history.data) {
               beforeMessageIds = new Set(history.data.map(({ info }) => info.id));
             } else {
-              console.warn("Auto model failover is disabled because session history was unavailable.");
+              console.warn(
+                "Auto model failover is disabled because session history was unavailable.",
+              );
             }
           } catch (error) {
-            console.warn("Auto model failover is disabled because session history could not be read.", error);
+            console.warn(
+              "Auto model failover is disabled because session history could not be read.",
+              error,
+            );
           }
         }
 
@@ -122,7 +129,7 @@ export function useSendMessage(options?: { onError?: (error: Error) => void }) {
           imageCount: images?.length ?? 0,
           provider: candidateProvider,
           model: candidateModel,
-          variant: autoModel ? undefined : selectedVariant ?? undefined,
+          variant: autoModel ? undefined : (selectedVariant ?? undefined),
         });
         try {
           const accepted = client.session.promptAsync(
@@ -146,10 +153,7 @@ export function useSendMessage(options?: { onError?: (error: Error) => void }) {
           if (autoModel && nextCandidate && beforeMessageIds) {
             try {
               const [history, statuses] = await Promise.all([
-                client.session.messages(
-                  { sessionID: activeSessionId },
-                  { throwOnError: true },
-                ),
+                client.session.messages({ sessionID: activeSessionId }, { throwOnError: true }),
                 client.session.status({}, { throwOnError: true }),
               ]);
               if (
@@ -168,7 +172,10 @@ export function useSendMessage(options?: { onError?: (error: Error) => void }) {
                 continue;
               }
             } catch (verificationError) {
-              console.warn("Auto model failover was stopped because safe retry could not be verified.", verificationError);
+              console.warn(
+                "Auto model failover was stopped because safe retry could not be verified.",
+                verificationError,
+              );
             }
           }
           throw error;

@@ -628,7 +628,30 @@ export const ExplorerEditSchema = Schema.Union(
 );
 export type ExplorerEdit = typeof ExplorerEditSchema.Type;
 
-export const ExplorerEditResultSchema = Schema.Struct({ name: Schema.String });
+export const ExplorerEditUndoSnapshotSchema = Schema.Struct({
+  action: Schema.Literal(
+    "rename",
+    "setField",
+    "addAttribute",
+    "removeAttribute",
+    "addTag",
+    "removeTag",
+  ),
+  kind: Schema.Literal("name", "property", "attribute", "tag"),
+  field: Schema.String,
+  valueType: Schema.optional(Schema.String),
+  before: Schema.String,
+  after: Schema.String,
+  beforePresent: Schema.Boolean,
+  afterPresent: Schema.Boolean,
+});
+export type ExplorerEditUndoSnapshot = typeof ExplorerEditUndoSnapshotSchema.Type;
+
+export const ExplorerEditResultSchema = Schema.Struct({
+  name: Schema.String,
+  rollbackId: Schema.optional(Schema.String),
+  undoSnapshot: Schema.optional(ExplorerEditUndoSnapshotSchema),
+});
 export type ExplorerEditResult = typeof ExplorerEditResultSchema.Type;
 
 // Roblox doesn't let these be renamed, moved or removed, or breaks without them.

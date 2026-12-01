@@ -105,7 +105,10 @@ describe("categorizeToolName", () => {
     expect(categorizeToolName("screen_capture")).toBe("studio");
     expect(categorizeToolName("search_asset")).toBe("assets");
     expect(categorizeToolName("generate_mesh")).toBe("generation3d");
+    expect(categorizeToolName("generate_animation")).toBe("character");
     expect(categorizeToolName("generate_avatar")).toBe("character");
+    expect(categorizeToolName("save_place")).toBe("studio");
+    expect(categorizeToolName("submit_feedback")).toBe("other");
     expect(categorizeToolName("http_get")).toBe("documentation");
     expect(categorizeToolName("open_cloud_invoke")).toBe("open_cloud");
   });
@@ -185,6 +188,26 @@ describe("collectVisualEngineReport", () => {
     expect(report.tools.some((entry) => entry.name === "generate_mesh" && !entry.discovered)).toBe(
       true,
     );
+  });
+
+  it("includes the additional Studio tools in the catalog without inventing schemas", async () => {
+    const report = await collectVisualEngineReport(deps());
+    for (const [name, category] of [
+      ["generate_animation", "character"],
+      ["save_place", "studio"],
+      ["submit_feedback", "other"],
+    ] as const) {
+      expect(report.tools.find((entry) => entry.name === name)).toMatchObject({
+        status: "unsupported",
+        discovered: false,
+        schemaState: "missing",
+        category,
+        inputSchema: null,
+      });
+    }
+    expect(KNOWN_STUDIO_TOOLS.generate_animation.contextRequirements?.requiresStudioId).toBe(true);
+    expect(KNOWN_STUDIO_TOOLS.save_place.contextRequirements?.requiresStudioId).toBe(true);
+    expect(KNOWN_STUDIO_TOOLS.submit_feedback.contextRequirements?.requiresStudioId).toBe(false);
   });
 
   it("marks catalog tools unavailable when Studio MCP is not installed", async () => {

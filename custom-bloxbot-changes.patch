@@ -1,0 +1,2026 @@
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/decision/AssetDecisionEngine.ts b/app-bloxbot-ai-main/electron/visual-engine/decision/AssetDecisionEngine.ts
+index f37b41e..8f1ec9e 100644
+--- a/app-bloxbot-ai-main/electron/visual-engine/decision/AssetDecisionEngine.ts
++++ b/app-bloxbot-ai-main/electron/visual-engine/decision/AssetDecisionEngine.ts
+@@ -1,5 +1,10 @@
+ import type {
+   AssetDecisionStrategy,
++  AssetProvenance,
++  AssetSearchCategory,
++  AssetSearchQuery,
++  PlanResolutionSummary,
++  PlanValidationRequirement,
+   VisualAssetRequest,
+   VisualAssetType,
+ } from "../planner/VisualPlanTypes";
+@@ -8,28 +13,123 @@ import { AssetSecurityInspector } from "./AssetSecurityInspector";
+ 
+ export interface DecisionEngineContext {
+   registry: RobloxCapabilityRegistry;
++  /** True only when the Asset Manager reports a live Blender bridge. */
+   blenderAvailable: boolean;
+   blenderVersion: string | null;
+   assetManagerRunning: boolean;
+ }
+ 
++
++
++/** One strategy that could serve a request, with why it ranked where it did. */
++export interface StrategyCandidate {
++  strategy: AssetDecisionStrategy;
++  tool: string;
++  provenance: AssetProvenance;
++  /** 0-100. Higher wins; ties break on the fixed tier order. */
++  score: number;
++  reachable: boolean;
++  rationale: string;
++}
++
+ export interface AssetDecisionOutcome {
+   strategy: AssetDecisionStrategy;
+   recommendedTool: string;
+   reason: string;
++  provenance: AssetProvenance;
+   fallbackStrategy?: AssetDecisionStrategy;
+   requiresSafetyInspection: boolean;
+-  searchQuery?: {
+-    keyword: string;
+-    assetType: "Model" | "Decal" | "MeshPart" | "Audio";
+-    freeOnly: boolean;
+-  };
++  searchQuery?: AssetSearchQuery;
++  /** Every strategy considered, best first, so the choice can be audited. */
++  candidates: StrategyCandidate[];
++  validationRequirements: PlanValidationRequirement[];
++}
++
++/** Request shape accepted by the decision engine. */
++export interface DecisionRequest {
++  name: string;
++  assetType: VisualAssetType;
++  prompt: string;
++  category: string;
++  isCustomGeometry?: boolean;
+ }
+ 
+ /**
+- * Intelligent Asset Decision Engine.
+- * Evaluates requested visual objects against the 4-tier hierarchy to prevent
+- * primitive-part-overuse and ensure high visual fidelity.
++ * Cameras, spawns and invisible bounds legitimately belong to primitive Parts;
++ * searching a catalog for them would waste a call and give a worse result.
++ */
++export const PRIMITIVE_PART_TYPES = new Set([
++  "invisible collision",
++  "collision",
++  "bounding box",
++  "blockout",
++  "spawn",
++  "camera anchor",
++]);
++
++const SEARCH_CATEGORY_BY_ASSET_TYPE: Partial<Record<VisualAssetType, AssetSearchCategory>> = {
++  complete_scene: "Model",
++  building: "Model",
++  individual_3d_asset: "Model",
++  modular_component: "Model",
++  character: "Model",
++  surface_material: "Texture",
++  texture: "Decal",
++  animation: "Animation",
++  visual_effect: "Decal",
++  audio: "Audio",
++};
++
++/** Tool that generates this asset type directly, when Studio's MCP exposes one. */
++const AI_GENERATION_TOOL_BY_ASSET_TYPE: Record<string, readonly string[]> = {
++  complete_scene: ["generate_scene"],
++  building: ["generate_scene", "generate_mesh"],
++  individual_3d_asset: ["generate_mesh", "generate_procedural_model"],
++  modular_component: ["generate_mesh", "generate_procedural_model"],
++  character: ["generate_mesh", "generate_character"],
++  surface_material: ["generate_material"],
++  texture: ["generate_texture"],
++  visual_effect: ["generate_texture"],
++  animation: ["generate_animation", "generate_character"],
++  audio: [],
++};
++
++/** Tiers, broken in this order when scores tie. */
++const TIER_ORDER: readonly AssetDecisionStrategy[] = [
++  "strategy_a_search",
++  "strategy_b_ai_generation",
++  "strategy_c_blender",
++  "strategy_d_modular",
++];
++
++const PROVENANCE: Record<AssetDecisionStrategy, AssetProvenance> = {
++  strategy_a_search: "creator_store_search",
++  strategy_b_ai_generation: "roblox_ai_generation",
++  strategy_c_blender: "blender_bridge",
++  strategy_d_modular: "modular_kit",
++};
++
++/** Objects whose visual quality depends on being a real model, not a Part. */
++const MODEL_FIRST_CATEGORIES = new Set([
++  "nature",
++  "props",
++  "furniture",
++  "vehicles",
++  "characters",
++  "roads",
++  "urban",
++  "props_and_decorations",
++]);
++
++const SEARCH_SPEED_SUFFIXES = ["free", "trees", "lamp", "bench", "chair", "car", "fence", "bush"];
++
++/**
++ * Asset Decision Engine.
++ *
++ * Scores the four acquisition strategies for every request against the live
++ * capability registry and answers with the best reachable one. Two properties
++ * matter: it never assumes a capability exists, and it never lets a visually
++ * complex object fall through to primitive Parts while a better tier is reachable.
+  */
+ export class AssetDecisionEngine {
+   readonly securityInspector: AssetSecurityInspector;
+@@ -38,156 +138,307 @@ export class AssetDecisionEngine {
+     this.securityInspector = new AssetSecurityInspector();
+   }
+ 
+-  /**
+-   * Evaluates the best asset creation or acquisition strategy for an object request.
+-   */
+-  decideStrategy(
+-    request: {
+-      name: string;
+-      assetType: VisualAssetType;
+-      prompt: string;
+-      category: string;
+-      isCustomGeometry?: boolean;
+-    },
++  /** Every strategy for a request, best first, with scoring details. */
++  evaluateCandidates(
++    request: DecisionRequest,
+     context: DecisionEngineContext,
+-  ): AssetDecisionOutcome {
+-    const { name, assetType, prompt, category, isCustomGeometry } = request;
+-    const lower = `${name} ${prompt} ${category}`.toLowerCase();
+-
+-    // 1. Complete Scene Generation -> Strategy B (generate_scene) if available
+-    if (assetType === "complete_scene") {
+-      if (context.registry.isToolUsable("generate_scene")) {
+-        return {
+-          strategy: "strategy_b_ai_generation",
+-          recommendedTool: "generate_scene",
+-          reason: "Roblox Studio MCP exposes 'generate_scene', allowing AI generation of cohesive environment layouts.",
+-          requiresSafetyInspection: false,
+-        };
+-      }
+-      return {
+-        strategy: "strategy_d_modular",
+-        recommendedTool: "modular_assembler",
+-        reason: "'generate_scene' is not exposed in this Studio MCP build; assembling the scene using modular road, building, and foliage assets.",
+-        requiresSafetyInspection: false,
+-      };
+-    }
+-
+-    // 2. Textures / Materials -> Strategy B if generate_material/generate_texture is available, else Strategy A
+-    if (assetType === "surface_material" || assetType === "texture") {
+-      const tool = assetType === "surface_material" ? "generate_material" : "generate_texture";
+-      if (context.registry.isToolUsable(tool)) {
+-        return {
+-          strategy: "strategy_b_ai_generation",
+-          recommendedTool: tool,
+-          reason: `Roblox Studio MCP exposes '${tool}' to generate high-resolution PBR surface textures directly.`,
+-          requiresSafetyInspection: false,
+-        };
+-      }
+-      return {
+-        strategy: "strategy_a_search",
+-        recommendedTool: "search_asset",
+-        reason: `Direct texture generation tool is unavailable; searching high-quality PBR textures or decals in the asset catalog.`,
+-        requiresSafetyInspection: false,
+-        searchQuery: {
+-          keyword: `${name} PBR texture`,
+-          assetType: "Decal",
+-          freeOnly: true,
+-        },
+-      };
+-    }
+-
+-    // 3. Custom Complex Geometry / Vehicles / Models -> Strategy C (Blender) if available & requested
+-    if (
+-      (isCustomGeometry || category === "vehicles" || lower.includes("custom model") || lower.includes("mesh assembly")) &&
+-      context.blenderAvailable
+-    ) {
+-      return {
+-        strategy: "strategy_c_blender",
+-        recommendedTool: "blender_bridge",
+-        reason: `Blender (${context.blenderVersion ?? "detected"}) is connected. Using Blender bridge for complex custom 3D geometry and clean UV topology.`,
+-        requiresSafetyInspection: false,
+-      };
+-    }
+-
+-    // 4. Standard 3D Props, Nature, Common Architecture -> Strategy A (Search existing high quality assets)
+-    const isStandardPropOrNature =
+-      category === "props" ||
+-      category === "nature" ||
+-      category === "roads" ||
+-      lower.includes("tree") ||
+-      lower.includes("lamp") ||
+-      lower.includes("bench") ||
+-      lower.includes("chair") ||
+-      lower.includes("car") ||
+-      lower.includes("fence");
+-
+-    if (isStandardPropOrNature) {
+-      return {
+-        strategy: "strategy_a_search",
+-        recommendedTool: "search_asset",
+-        reason: `High visual fidelity is best achieved by finding verified high-quality Creator Store / local library models rather than primitive parts.`,
+-        requiresSafetyInspection: true,
+-        searchQuery: {
+-          keyword: name,
+-          assetType: "Model",
+-          freeOnly: true,
+-        },
+-      };
+-    }
+-
+-    // 5. Direct 3D Mesh AI Generation -> Strategy B (generate_mesh) if available
+-    if (context.registry.isToolUsable("generate_mesh")) {
+-      return {
+-        strategy: "strategy_b_ai_generation",
+-        recommendedTool: "generate_mesh",
+-        reason: "Roblox Studio MCP exposes 'generate_mesh' for direct 3D model generation from prompt.",
+-        requiresSafetyInspection: false,
+-      };
+-    }
++  ): StrategyCandidate[] {
++    const candidates = TIER_ORDER.map((strategy) =>
++      this.scoreStrategy(strategy, request, context),
++    );
++    return candidates.sort((a, b) => {
++      // Reachable strategies always outrank unreachable ones.
++      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
++      if (b.score !== a.score) return b.score - a.score;
++      return TIER_ORDER.indexOf(a.strategy) - TIER_ORDER.indexOf(b.strategy);
++    });
++  }
+ 
+-    // 6. Strategy C (Blender) as next fallback if available
+-    if (context.blenderAvailable) {
+-      return {
+-        strategy: "strategy_c_blender",
+-        recommendedTool: "blender_bridge",
+-        reason: "Neither search nor direct mesh generation was ideal; using connected Blender for geometry modeling.",
+-        requiresSafetyInspection: false,
+-      };
+-    }
++  /**
++   * Chooses the strategy for one object.
++   */
++  decideStrategy(request: DecisionRequest, context: DecisionEngineContext): AssetDecisionOutcome {
++    const candidates = this.evaluateCandidates(request, context);
++    const chosen = candidates[0];
++    const search = this.buildSearchQuery(request);
+ 
+-    // 7. Strategy D (Modular Asset Construction)
+     return {
+-      strategy: "strategy_d_modular",
+-      recommendedTool: "modular_assembler",
+-      reason: "Constructing from modular architectural components and using primitive Parts strictly for bounding boxes, collision, and simple structural anchors.",
+-      requiresSafetyInspection: false,
++      strategy: chosen.strategy,
++      recommendedTool: chosen.tool,
++      reason: chosen.rationale,
++      provenance: chosen.provenance,
++      fallbackStrategy: candidates.find((candidate) => candidate.reachable)?.strategy,
++      requiresSafetyInspection: chosen.strategy === "strategy_a_search",
++      searchQuery: chosen.strategy === "strategy_a_search" ? search : undefined,
++      candidates,
++      validationRequirements: this.validationRequirements(
++        request,
++        chosen.strategy,
++        chosen.tool,
++      ),
+     };
+   }
+ 
+   /**
+-   * Applies the decision engine to an array of VisualAssetRequests.
++   * True when nothing better than primitive Parts is reachable for this object.
++   * Callers use it to warn rather than silently accept a Part-built result.
+    */
++  isPrimitivePartFallback(
++    request: DecisionRequest,
++    context: DecisionEngineContext,
++  ): boolean {
++    if (isPrimitivePartAppropriate(request)) return false;
++    return !this.evaluateCandidates(request, context).some(
++      (candidate) => candidate.reachable && candidate.strategy !== "strategy_d_modular",
++    );
++  }
++
++  /** Builds the Creator Store query a search strategy would issue. */
++  buildSearchQuery(request: DecisionRequest): AssetSearchQuery {
++    const category = SEARCH_CATEGORY_BY_ASSET_TYPE[request.assetType] ?? "Model";
++    const keywords = tokenize(`${request.name} ${request.prompt} ${request.category}`)
++      .filter((word) => word.length > 2)
++      .slice(0, 8);
++    return {
++      keyword: request.name,
++      assetType: category,
++      freeOnly: true,
++      keywords,
++    };
++  }
++
++  /** Applies the engine to every request in a plan and records the mix. */
+   resolvePlanStrategies(
+     requests: VisualAssetRequest[],
+     context: DecisionEngineContext,
+   ): VisualAssetRequest[] {
+-    return requests.map((req) => {
++    return requests.map((request) => {
+       const outcome = this.decideStrategy(
+         {
+-          name: req.name,
+-          assetType: req.assetType,
+-          prompt: req.prompt,
+-          category: req.category,
++          name: request.name,
++          assetType: request.assetType,
++          prompt: request.prompt,
++          category: request.category,
+         },
+         context,
+       );
+-
+       return {
+-        ...req,
++        ...request,
+         strategy: outcome.strategy,
+         strategyReason: outcome.reason,
+         selectedToolOrSource: outcome.recommendedTool,
++        referenceImages: request.referenceImages,
+       };
+     });
+   }
++
++  /** Counts what a resolved plan ended up using, for the quality report. */
++  summarizeResolution(
++    planId: string,
++    requests: readonly VisualAssetRequest[],
++  ): PlanResolutionSummary {
++    const strategyCounts: Record<AssetDecisionStrategy, number> = {
++      strategy_a_search: 0,
++      strategy_b_ai_generation: 0,
++      strategy_c_blender: 0,
++      strategy_d_modular: 0,
++    };
++    let primitivePartOnlyRequests = 0;
++
++    for (const request of requests) {
++      strategyCounts[request.strategy] += 1;
++      if (request.strategy === "strategy_d_modular" && !isPrimitivePartAppropriate(request)) {
++        primitivePartOnlyRequests += 1;
++      }
++    }
++
++    return {
++      planId,
++      totalRequests: requests.length,
++      strategyCounts,
++      primitivePartOnlyRequests,
++      unresolvedRequests: requests
++        .filter((request) => !request.selectedToolOrSource)
++        .map((request) => request.name),
++      visualStrategyApplied: requests.some(
++        (request) => request.strategy !== "strategy_d_modular",
++      ),
++    };
++  }
++
++  private scoreStrategy(
++    strategy: AssetDecisionStrategy,
++    request: DecisionRequest,
++    context: DecisionEngineContext,
++  ): StrategyCandidate {
++    switch (strategy) {
++      case "strategy_a_search":
++        return this.scoreSearch(request, context);
++      case "strategy_b_ai_generation":
++        return this.scoreAiGeneration(request, context);
++      case "strategy_c_blender":
++        return this.scoreBlender(request, context);
++      case "strategy_d_modular":
++        return this.scoreModular(request);
++    }
++  }
++
++  private scoreSearch(
++    request: DecisionRequest,
++    context: DecisionEngineContext,
++  ): StrategyCandidate {
++    const searchToolAvailable = context.registry.isToolUsable("search_asset");
++    const assetType = request.assetType;
++    const category = request.category.toLowerCase();
++    const lower = `${request.name} ${request.prompt}`.toLowerCase();
++
++    // Primitive-appropriate objects are never searched for.
++    if (isPrimitivePartAppropriate(request)) {
++      return {
++        strategy: "strategy_a_search",
++        tool: "search_asset",
++        provenance: PROVENANCE.strategy_a_search,
++        score: 0,
++        reachable: false,
++        rationale:
++          "This object is technical structure (collision, bounds or a spawn) where a primitive Part is the correct representation.",
++      };
++    }
++
++    let score = 50;
++    if (MODEL_FIRST_CATEGORIES.has(category)) score += 20;
++    if (assetType === "individual_3d_asset" || assetType === "modular_component") score += 12;
++    if (assetType === "building") score += 4;
++    if (assetType === "surface_material" || assetType === "texture") score += 6;
++    if (assetType === "character") score -= 10; // catalog characters rarely match a rig spec
++    if (assetType === "animation" || assetType === "audio") score += 10;
++    if (SEARCH_SPEED_SUFFIXES.some((suffix) => lower.includes(suffix))) score += 6;
++    // A full scene is many objects; assembling it from catalog search alone is slow.
++    if (assetType === "complete_scene") score -= 25;
++    if (request.isCustomGeometry || category === "vehicles") score -= 15;
++
++    return {
++      strategy: "strategy_a_search",
++      tool: "search_asset",
++      provenance: PROVENANCE.strategy_a_search,
++      score: searchToolAvailable ? score : 0,
++      reachable: searchToolAvailable,
++      rationale: searchToolAvailable
++        ? `Searching the Creator Store and local library for an existing ${assetType.replaceAll("_", " ")} keeps visual fidelity high and avoids rebuilding geometry from primitive Parts.`
++        : "Asset search is not advertised by this Studio MCP build, so existing models cannot be looked up here.",
++    };
++  }
++
++  private scoreAiGeneration(
++    request: DecisionRequest,
++    context: DecisionEngineContext,
++  ): StrategyCandidate {
++    const tools = AI_GENERATION_TOOL_BY_ASSET_TYPE[request.assetType] ?? ["generate_mesh"];
++    const usable = tools.find((tool) => context.registry.isToolUsable(tool));
++    const category = request.category.toLowerCase();
++
++    let score = 55;
++    if (request.assetType === "complete_scene") score += 25;
++    if (request.assetType === "surface_material" || request.assetType === "texture") score += 20;
++    if (request.assetType === "building") score += 8;
++    if (MODEL_FIRST_CATEGORIES.has(category)) score -= 10;
++    if (request.isCustomGeometry) score += 5;
++
++    return {
++      strategy: "strategy_b_ai_generation",
++      tool: usable ?? tools[0],
++      provenance: PROVENANCE.strategy_b_ai_generation,
++      score: usable ? score : 0,
++      reachable: usable !== undefined,
++      rationale: usable
++        ? `Studio's MCP exposes '${usable}', which generates this directly inside the place without hand-building geometry.`
++        : `No generation tool for a ${request.assetType.replaceAll("_", " ")} (${tools.join(", ")}) is advertised by this Studio MCP build.`,
++    };
++  }
++
++  private scoreBlender(
++    request: DecisionRequest,
++    context: DecisionEngineContext,
++  ): StrategyCandidate {
++    const category = request.category.toLowerCase();
++    let score = 35;
++    if (request.isCustomGeometry) score += 45;
++    if (category === "vehicles") score += 20;
++    if (request.assetType === "building") score += 10;
++    if (request.assetType === "complete_scene") score += 5;
++    if (MODEL_FIRST_CATEGORIES.has(category)) score -= 15;
++    if (request.assetType === "animation" || request.assetType === "audio") score -= 25;
++
++    const version = context.blenderVersion ?? "detected";
++    return {
++      strategy: "strategy_c_blender",
++      tool: "blender_bridge",
++      provenance: PROVENANCE.strategy_c_blender,
++      score: context.blenderAvailable ? score : 0,
++      reachable: context.blenderAvailable,
++      rationale: context.blenderAvailable
++        ? `A live Blender bridge (${version}) is connected through the Asset Manager, so custom geometry and UV work can be authored properly.`
++        : context.assetManagerRunning
++          ? "Blender integration code exists, but no live Blender connection is reporting, so it is not used."
++          : "The Asset Manager is not running, so Blender cannot be confirmed as connected.",
++    };
++  }
++
++  private scoreModular(request: DecisionRequest): StrategyCandidate {
++    const primitive = isPrimitivePartAppropriate(request);
++    return {
++      strategy: "strategy_d_modular",
++      tool: "modular_assembler",
++      provenance: PROVENANCE.strategy_d_modular,
++      // Modular kits are always reachable. For technical structure they win
++      // outright; for visual objects they stay below every other tier's base so
++      // they only win when nothing better is available.
++      score: primitive ? 95 : 25,
++      reachable: true,
++      rationale: primitive
++        ? "A primitive Part is the correct representation for technical structure such as collision, bounds or a spawn point."
++        : "Assembling from modular kit pieces; primitive Parts are limited to bounds, collision and structural anchors rather than serving as the visual finish.",
++    };
++  }
++
++  private validationRequirements(
++    request: DecisionRequest,
++    strategy: AssetDecisionStrategy,
++    tool: string,
++  ): PlanValidationRequirement[] {
++    const requirements: PlanValidationRequirement[] = ["studio_target_verified"];
++    if (strategy === "strategy_a_search") {
++      // Third-party models can carry arbitrary scripts; never trust them blind.
++      requirements.push("script_security_inspection");
++    }
++    if (tool === "generate_scene") {
++      // A generated scene can insert content directly into the place.
++      requirements.push("user_approval", "existing_children_preserved", "bounding_box_respected");
++    }
++    if (strategy === "strategy_c_blender" || strategy === "strategy_b_ai_generation") {
++      requirements.push("collision_fidelity_set");
++    }
++    if (strategy === "strategy_d_modular" && !isPrimitivePartAppropriate(request)) {
++      requirements.push("collision_fidelity_set");
++    }
++    return requirements;
++  }
++}
++
++/**
++ * Whether this object is technical structure rather than a visual asset.
++ */
++export function isPrimitivePartAppropriate(
++  request: Pick<DecisionRequest, "name" | "prompt" | "category" | "assetType">,
++): boolean {
++  const haystack = `${request.name} ${request.prompt} ${request.category}`.toLowerCase();
++  if (request.assetType === "complete_scene" || request.assetType === "building") return false;
++  return [...PRIMITIVE_PART_TYPES].some((marker) => haystack.includes(marker));
++}
++
++function tokenize(value: string): string[] {
++  return value
++    .toLowerCase()
++    .split(/[^a-z0-9]+/)
++    .filter(Boolean);
+ }
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/decision/AssetSearchRanker.ts b/app-bloxbot-ai-main/electron/visual-engine/decision/AssetSearchRanker.ts
+new file mode 100644
+index 0000000..a03c9d5
+--- /dev/null
++++ b/app-bloxbot-ai-main/electron/visual-engine/decision/AssetSearchRanker.ts
+@@ -0,0 +1,242 @@
++import type { AssetSearchCategory, AssetSearchQuery } from "../planner/VisualPlanTypes";
++
++/**
++ * One result as Studio's `search_asset` reported it. Everything is optional
++ * because the MCP build decides which fields it returns; nothing here is invented.
++ */
++export interface RawAssetSearchResult {
++  id?: string | number;
++  assetId?: string | number;
++  name?: string;
++  title?: string;
++  creatorName?: string;
++  creator?: string | { name?: string };
++  /** Studio may report price as a number, as a string, or as a range. */
++  price?: number | string;
++  cost?: number | string;
++  isFree?: boolean;
++  free?: boolean;
++  assetType?: string;
++  type?: string;
++  description?: string;
++  tags?: string[];
++  likes?: number;
++  favorites?: number;
++  updatedAt?: string;
++  createdAt?: string;
++}
++
++export interface RankedAsset {
++  id: string;
++  name: string;
++  creator: string | null;
++  assetType: string | null;
++  priceRobux: number | null;
++  free: boolean;
++  /** 0-100 relevance and quality estimate. */
++  score: number;
++  relevance: number;
++  quality: number;
++  reasons: string[];
++  raw: RawAssetSearchResult;
++}
++
++export interface AssetSearchRankingOptions {
++  /** Only keep results that can be used without payment. */
++  freeOnly?: boolean;
++  /** Asset category the request needs; mismatches rank lower, never higher. */
++  requiredType?: AssetSearchCategory;
++  limit?: number;
++}
++
++const TYPE_ALIASES: Record<string, AssetSearchCategory[]> = {
++  model: ["Model"],
++  mesh: ["MeshPart", "Model"],
++  meshpart: ["MeshPart", "Model"],
++  package: ["Model"],
++  decal: ["Decal", "Texture"],
++  image: ["Decal", "Texture"],
++  texture: ["Texture", "Decal"],
++  audio: ["Audio"],
++  sound: ["Audio"],
++  animation: ["Animation"],
++};
++
++const STOP_WORDS = new Set([
++  "a",
++  "an",
++  "the",
++  "with",
++  "and",
++  "for",
++  "of",
++  "in",
++  "on",
++  "realistic",
++  "high",
++  "quality",
++  "detailed",
++  "model",
++]);
++
++/** Studio reports price inconsistently; read every shape it can take. */
++export function parsePrice(value: unknown): number | null {
++  if (typeof value === "number" && Number.isFinite(value)) return value;
++  if (typeof value !== "string") return null;
++  const numbers = value.match(/\d+(?:\.\d+)?/g);
++  if (!numbers) return null;
++  const parsed = numbers.map(Number);
++  // A range such as "0 - 100" is priced by its lower bound.
++  return Math.min(...parsed);
++}
++
++function normalize(value: string): string {
++  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
++}
++
++function relevanceFor(raw: RawAssetSearchResult, query: AssetSearchQuery): {
++  score: number;
++  reasons: string[];
++} {
++  const reasons: string[] = [];
++  const name = normalize(String(raw.name ?? raw.title ?? ""));
++  const description = normalize(String(raw.description ?? ""));
++  const tags = (raw.tags ?? []).map((tag) => normalize(tag));
++  const terms = [
++    ...normalize(query.keyword).split(" "),
++    ...query.keywords.map(normalize).flatMap((keyword) => keyword.split(" ")),
++  ].filter((term) => term.length > 1 && !STOP_WORDS.has(term));
++
++  const unique = [...new Set(terms)];
++  if (unique.length === 0) return { score: 50, reasons };
++
++  let matched = 0;
++  for (const term of unique) {
++    if (name.includes(term)) {
++      matched += 2;
++      continue;
++    }
++    if (tags.some((tag) => tag.includes(term))) {
++      matched += 1.5;
++      continue;
++    }
++    if (description.includes(term)) matched += 0.5;
++  }
++
++  const ratio = Math.min(1, matched / (unique.length * 2));
++  const score = Math.round(ratio * 100);
++  if (ratio >= 0.75) reasons.push(`Matches most keywords (${unique.length} terms).`);
++  else if (ratio >= 0.4) reasons.push("Matches some keywords.");
++  else reasons.push("Weak keyword match for the request.");
++  return { score, reasons };
++}
++
++function qualityFor(raw: RawAssetSearchResult): { score: number; reasons: string[] } {
++  const reasons: string[] = [];
++  let score = 50;
++
++  const likes = typeof raw.likes === "number" && Number.isFinite(raw.likes) ? raw.likes : null;
++  const favorites =
++    typeof raw.favorites === "number" && Number.isFinite(raw.favorites) ? raw.favorites : null;
++  const popularity = likes ?? favorites;
++  if (popularity !== null && popularity > 0) {
++    // log scale: 10 likes is meaningfully better than 0, 1000 not 100x better than 10.
++    score += Math.min(30, Math.round(Math.log10(popularity + 1) * 12));
++    reasons.push(`Adoption signal: ${popularity} likes/favorites.`);
++  }
++
++  const updated = raw.updatedAt ? Date.parse(raw.updatedAt) : Number.NaN;
++  if (Number.isFinite(updated)) {
++    const yearsOld = (Date.now() - updated) / (365 * 24 * 60 * 60 * 1000);
++    if (yearsOld <= 2) {
++      score += 10;
++      reasons.push("Updated recently.");
++    } else if (yearsOld >= 6) {
++      score -= 10;
++      reasons.push("Not updated in over six years.");
++    }
++  }
++
++  if (typeof raw.creator === "object" && raw.creator !== null) {
++    if (raw.creator.name) reasons.push(`Published by ${raw.creator.name}.`);
++  } else if (typeof raw.creatorName === "string" && raw.creatorName) {
++    reasons.push(`Published by ${raw.creatorName}.`);
++  }
++
++  return { score: Math.max(0, Math.min(100, score)), reasons };
++}
++
++/**
++ * Filters and ranks the results of a real `search_asset` call.
++ *
++ * Filtering is deliberately conservative: a result whose price cannot be read is
++ * dropped when free assets are required, because guessing "probably free" is how
++ * a paid asset gets used by accident.
++ */
++export function rankAssetSearchResults(
++  results: readonly RawAssetSearchResult[],
++  query: AssetSearchQuery,
++  options: AssetSearchRankingOptions = {},
++): RankedAsset[] {
++  const limit = options.limit ?? 10;
++  const requiredType = options.requiredType;
++  const ranked: RankedAsset[] = [];
++
++  for (const raw of results) {
++    const id = raw.id ?? raw.assetId;
++    if (id === undefined || id === null || String(id).trim() === "") continue;
++
++    const price = parsePrice(raw.price ?? raw.cost);
++    const explicitlyFree = raw.isFree === true || raw.free === true;
++    const free = explicitlyFree || price === 0;
++    if ((options.freeOnly ?? query.freeOnly) && !free) continue;
++
++    const reportedType = String(raw.assetType ?? raw.type ?? "").trim();
++    let typeScore = 50;
++    if (requiredType && reportedType) {
++      const aliases = TYPE_ALIASES[normalize(reportedType)] ?? [];
++      if (aliases.includes(requiredType)) {
++        typeScore = 100;
++      } else {
++        // A wrong asset type can still be useful (a mesh for a model), but only
++        // when the alias table says so; otherwise it is a genuine mismatch.
++        typeScore = 0;
++      }
++    }
++
++    const relevance = relevanceFor(raw, query);
++    const quality = qualityFor(raw);
++    const reasons = [...relevance.reasons, ...quality.reasons];
++    if (typeScore === 100) reasons.push(`Cancels a matching ${requiredType} result.`);
++    if (typeScore === 0) reasons.push(`Asset type '${reportedType}' does not fit ${requiredType}.`);
++
++    const score = Math.round(relevance.score * 0.55 + quality.score * 0.25 + typeScore * 0.2);
++
++    ranked.push({
++      id: String(id),
++      name: String(raw.name ?? raw.title ?? `Asset ${String(id)}`),
++      creator:
++        typeof raw.creator === "string"
++          ? raw.creator
++          : (raw.creator?.name ?? raw.creatorName ?? null),
++      assetType: reportedType || null,
++      priceRobux: price,
++      free,
++      score,
++      relevance: relevance.score,
++      quality: quality.score,
++      reasons,
++      raw,
++    });
++  }
++
++  return ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, limit);
++}
++
++/**
++ * Stable identity for duplicate detection across searches: the same store asset
++ * must never be inserted twice into one plan.
++ */
++export function assetIdentity(result: Pick<RankedAsset, "id" | "assetType">): string {
++  return `${normalize(result.assetType ?? "unknown")}:${result.id}`;
++}
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/decision/SceneApplicationGuard.ts b/app-bloxbot-ai-main/electron/visual-engine/decision/SceneApplicationGuard.ts
+new file mode 100644
+index 0000000..c948840
+--- /dev/null
++++ b/app-bloxbot-ai-main/electron/visual-engine/decision/SceneApplicationGuard.ts
+@@ -0,0 +1,223 @@
++import type { SceneSection, VisualScenePlan } from "../planner/VisualPlanTypes";
++
++/**
++ * What must be true before a generated scene may be inserted into Studio.
++ * `generate_scene` writes content directly into the place, so it is treated as a
++ * modifying operation rather than a read.
++ */
++export interface SceneApplyPreconditions {
++  /** The plan the caller intends to apply. */
++  plan: VisualScenePlan;
++  /** Section ids to generate; defaults to the whole plan when omitted. */
++  sectionIds?: readonly string[];
++  /** Studio id the caller verified against list_roblox_studios. */
++  studioId: string | null;
++  /** Studio ids the MCP server actually reported as connected. */
++  connectedStudioIds: readonly string[];
++  /** Where the generated content will be placed. */
++  destination: string | null;
++  /** A summary of what already exists at the destination. */
++  existingContent: readonly string[];
++  /** Set only by an explicit user go-ahead for this plan. */
++  userApproved: boolean;
++  /** Whether generate_scene accepts reference images in this MCP build. */
++  referenceImagesSupported: boolean;
++}
++
++export interface SceneApplyBlockedReason {
++  code:
++    | "no_sections"
++    | "unknown_section"
++    | "unverified_studio"
++    | "no_destination"
++    | "destination_occupied"
++    | "no_approval"
++    | "unsupported_reference_images";
++  message: string;
++}
++
++export interface SceneApplyPlan {
++  allowed: boolean;
++  blockedReasons: SceneApplyBlockedReason[];
++  /** The preview the user should see before approving. */
++  preview: ScenePreview;
++  /** Ordered calls to make once allowed. */
++  operations: SceneApplyOperation[];
++}
++
++export interface SceneApplyOperation {
++  sectionId: string;
++  sectionLabel: string;
++  tool: "generate_scene";
++  containerPath: string;
++  arguments: Record<string, unknown>;
++  /** What "did not change the place" looks like, for the post-check. */
++  preserveExisting: boolean;
++}
++
++export interface ScenePreview {
++  planTitle: string;
++  destination: string | null;
++  studioId: string | null;
++  existingContent: string[];
++  sections: {
++    id: string;
++    label: string;
++    containerPath: string;
++    sizeStuds: [number, number, number];
++    position: [number, number, number];
++    referenceImages: string[];
++    prompt: string;
++  }[];
++  notes: string[];
++}
++
++function boundingBoxArguments(section: SceneSection): Record<string, unknown> {
++  return {
++    min: section.bounds.min,
++    max: section.bounds.max,
++    size: section.bounds.size,
++  };
++}
++
++/**
++ * Turns a scene plan into an ordered, reviewed set of `generate_scene` calls.
++ *
++ * It refuses rather than guesses: an unverified Studio, an occupied destination or
++ * a missing approval all block the plan, and the caller gets the reasons plus the
++ * preview to show the user.
++ */
++export function prepareSceneApplication(preconditions: SceneApplyPreconditions): SceneApplyPlan {
++  const { plan, studioId, connectedStudioIds, destination, existingContent, userApproved } =
++    preconditions;
++  const blockedReasons: SceneApplyBlockedReason[] = [];
++  const notes: string[] = [];
++
++  const requestedSections = preconditions.sectionIds
++    ? plan.sections.filter((section) => preconditions.sectionIds?.includes(section.id))
++    : plan.sections;
++
++  if (plan.sections.length === 0) {
++    blockedReasons.push({
++      code: "no_sections",
++      message: "This plan has no sections to generate.",
++    });
++  }
++
++  const missingSections = (preconditions.sectionIds ?? []).filter(
++    (id) => !plan.sections.some((section) => section.id === id),
++  );
++  if (missingSections.length > 0) {
++    blockedReasons.push({
++      code: "unknown_section",
++      message: `These sections are not part of this plan: ${missingSections.join(", ")}.`,
++    });
++  }
++
++  if (!studioId || !connectedStudioIds.includes(studioId)) {
++    blockedReasons.push({
++      code: "unverified_studio",
++      message:
++        "Choose a Studio instance from list_roblox_studios first; generated content is inserted into a specific place.",
++    });
++  }
++
++  if (!destination || destination.trim() === "") {
++    blockedReasons.push({
++      code: "no_destination",
++      message: "Name the destination instance for the generated sections, for example Workspace.CityDistrict.",
++    });
++  } else if (existingContent.length > 0) {
++    // Never overwrite what the user already built. A new folder is required.
++    blockedReasons.push({
++      code: "destination_occupied",
++      message: `'${destination}' already contains ${existingContent.slice(0, 5).join(", ")}. Generated content must go into a new, empty container so the existing environment is preserved.`,
++    });
++  }
++
++  if (!userApproved) {
++    blockedReasons.push({
++      code: "no_approval",
++      message:
++        "Generating a scene modifies the place directly. Show the preview to the user and get their approval before applying it.",
++    });
++  }
++
++  const sectionsWithImages = requestedSections.filter(
++    (section) => (section.referenceImages?.length ?? 0) > 0,
++  );
++  if (sectionsWithImages.length > 0 && !preconditions.referenceImagesSupported) {
++    blockedReasons.push({
++      code: "unsupported_reference_images",
++      message:
++        "This Studio MCP build's generate_scene does not accept reference images, so the prepared images cannot be attached.",
++    });
++  }
++
++  const allowed = blockedReasons.length === 0;
++
++  if (requestedSections.length > 3) {
++    notes.push(
++      `This plan generates ${requestedSections.length} sections. Generate them one at a time and inspect each result before starting the next.`,
++    );
++  }
++  if (!preconditions.referenceImagesSupported && sectionsWithImages.length === 0) {
++    notes.push(
++      "generate_scene is used with a text prompt only; this build exposes no reference-image input.",
++    );
++  }
++
++  const operations: SceneApplyOperation[] = requestedSections.map((section) => ({
++    sectionId: section.id,
++    sectionLabel: section.label,
++    tool: "generate_scene",
++    containerPath: section.containerPath,
++    arguments: {
++      studio_id: studioId ?? "",
++      prompt: section.prompt,
++      destination: section.containerPath,
++      bounding_box: boundingBoxArguments(section),
++      ...(preconditions.referenceImagesSupported && section.referenceImages?.length
++        ? { reference_images: section.referenceImages }
++        : {}),
++    },
++    preserveExisting: true,
++  }));
++
++  return {
++    allowed,
++    blockedReasons,
++    preview: {
++      planTitle: plan.title,
++      destination,
++      studioId,
++      existingContent: [...existingContent],
++      sections: requestedSections.map((section) => ({
++        id: section.id,
++        label: section.label,
++        containerPath: section.containerPath,
++        sizeStuds: section.bounds.size,
++        position: section.position,
++        referenceImages: section.referenceImages ?? [],
++        prompt: section.prompt,
++      })),
++      notes,
++    },
++    operations,
++  };
++}
++
++/**
++ * Verifies after generation that the pre-existing content survived. Returning
++ * names rather than a boolean keeps the caller's report honest.
++ */
++export function verifyExistingContentPreserved(
++  before: readonly string[],
++  after: readonly string[],
++): { preserved: boolean; missing: string[]; added: string[] } {
++  const afterSet = new Set(after);
++  const beforeSet = new Set(before);
++  const missing = before.filter((name) => !afterSet.has(name));
++  const added = after.filter((name) => !beforeSet.has(name));
++  return { preserved: missing.length === 0, missing, added };
++}
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/generation/ReferenceImagePreparation.ts b/app-bloxbot-ai-main/electron/visual-engine/generation/ReferenceImagePreparation.ts
+new file mode 100644
+index 0000000..fb1a2b1
+--- /dev/null
++++ b/app-bloxbot-ai-main/electron/visual-engine/generation/ReferenceImagePreparation.ts
+@@ -0,0 +1,190 @@
++import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
++
++import { mcpData, mcpError } from "../../studioQueries";
++
++/** Image container formats a reference image can arrive in. */
++export const SUPPORTED_REFERENCE_FORMATS = ["png", "jpg", "jpeg", "webp"] as const;
++
++export const MAX_REFERENCE_IMAGE_BYTES = 12 * 1024 * 1024;
++
++export interface ReferenceImageSource {
++  /** Local file path or http(s) URL chosen by the user or found in the workspace. */
++  location: string;
++  /** Optional caption that tells the model what to take from the image. */
++  caption?: string;
++}
++
++export interface PreparedReferenceImage {
++  source: string;
++  storedAssetId: string | null;
++  mimeType: string;
++  /** True when Studio accepted the image and returned a reference we can pass on. */
++  ready: boolean;
++  reason: string | null;
++}
++
++export interface ReferenceImagePreparationOptions {
++  /** Calls Studio's store_image, injected so tests don't need a live MCP. */
++  storeImage: (args: Record<string, unknown>) => Promise<CallToolResult>;
++  /** Whether the target generation tool documents a reference-image input. */
++  referenceInputSupported: boolean;
++  /** Tool name the images are being prepared for, used in messages. */
++  targetTool: string;
++}
++
++/** How the target tool wants images referenced, read from its real schema. */
++export interface ReferenceInputShape {
++  /** Argument that carries the images. */
++  argument: string;
++  /** True when the schema expects an array of ids rather than one id. */
++  multiple: boolean;
++  /** True when the schema accepts URLs directly, so storing is unnecessary. */
++  acceptsUrls: boolean;
++}
++
++/**
++ * Reads the reference-image input from a tool's advertised input schema.
++ * Returns null when the tool documents no such input — the caller must then skip
++ * images instead of sending an argument the server would reject.
++ */
++export function readReferenceInputShape(inputSchema: unknown): ReferenceInputShape | null {
++  if (inputSchema === null || typeof inputSchema !== "object") return null;
++  const properties = (inputSchema as { properties?: unknown }).properties;
++  if (properties === null || typeof properties !== "object") return null;
++
++  for (const [name, rawSchema] of Object.entries(properties as Record<string, unknown>)) {
++    if (!/image|texture|reference/i.test(name)) continue;
++    if (rawSchema === null || typeof rawSchema !== "object") continue;
++    const schema = rawSchema as { type?: unknown; items?: unknown; format?: unknown };
++    const isArray = schema.type === "array";
++    const describesUrl = /uri|url/i.test(String(schema.format ?? ""));
++    return {
++      argument: name,
++      multiple: isArray,
++      acceptsUrls: describesUrl,
++    };
++  }
++  return null;
++}
++
++function extensionOf(location: string): string | null {
++  const match = /\.([a-z0-9]+)(?:\?.*)?$/i.exec(location);
++  if (!match) return null;
++  const extension = match[1].toLowerCase();
++  return (SUPPORTED_REFERENCE_FORMATS as readonly string[]).includes(extension) ? extension : null;
++}
++
++/**
++ * Prepares local reference images for a generation tool.
++ *
++ * Images are only stored through Studio's own `store_image`, so nothing is
++ * uploaded anywhere by BloxBot itself, and a tool that documents no image input
++ * gets none rather than a rejected argument.
++ */
++export async function prepareReferenceImages(
++  sources: readonly ReferenceImageSource[],
++  options: ReferenceImagePreparationOptions,
++): Promise<PreparedReferenceImage[]> {
++  const results: PreparedReferenceImage[] = [];
++
++  for (const source of sources) {
++    const extension = extensionOf(source.location);
++    const mimeType = extension === "jpg" || extension === "jpeg" ? "image/jpeg" : extension ? `image/${extension}` : "application/octet-stream";
++
++    if (!options.referenceInputSupported) {
++      results.push({
++        source: source.location,
++        storedAssetId: null,
++        mimeType,
++        ready: false,
++        reason: `${options.targetTool} does not document a reference-image input in this MCP build, so the image was not attached.`,
++      });
++      continue;
++    }
++
++    if (!extension) {
++      results.push({
++        source: source.location,
++        storedAssetId: null,
++        mimeType,
++        ready: false,
++        reason: `Unsupported image format. Use one of: ${SUPPORTED_REFERENCE_FORMATS.join(", ")}.`,
++      });
++      continue;
++    }
++
++    try {
++      const stored = await options.storeImage({
++        path: source.location,
++        ...(source.caption ? { name: source.caption } : {}),
++      });
++      const error = mcpError(stored);
++      if (error) {
++        results.push({
++          source: source.location,
++          storedAssetId: null,
++          mimeType,
++          ready: false,
++          reason: `Studio could not store this image: ${error}`,
++        });
++        continue;
++      }
++
++      const data = mcpData(stored);
++      const assetId = extractAssetId(data);
++      if (!assetId) {
++        results.push({
++          source: source.location,
++          storedAssetId: null,
++          mimeType,
++          ready: false,
++          reason:
++            "Studio stored the image but returned no asset id, so it cannot be referenced safely.",
++        });
++        continue;
++      }
++
++      results.push({
++        source: source.location,
++        storedAssetId: assetId,
++        mimeType,
++        ready: true,
++        reason: null,
++      });
++    } catch (cause) {
++      results.push({
++        source: source.location,
++        storedAssetId: null,
++        mimeType,
++        ready: false,
++        reason: cause instanceof Error ? cause.message : String(cause),
++      });
++    }
++  }
++
++  return results;
++}
++
++function extractAssetId(data: unknown): string | null {
++  if (data === null || typeof data !== "object") {
++    return typeof data === "string" && data.trim() ? data.trim() : null;
++  }
++  const record = data as Record<string, unknown>;
++  for (const key of ["asset_id", "assetId", "id", "texture_id", "image_id"]) {
++    const value = record[key];
++    if (typeof value === "string" && value.trim()) return value.trim();
++    if (typeof value === "number" && Number.isFinite(value)) return String(value);
++  }
++  return null;
++}
++
++/** Values to pass to the generation tool's reference-image argument. */
++export function referenceArguments(
++  prepared: readonly PreparedReferenceImage[],
++  shape: ReferenceInputShape,
++): Record<string, unknown> {
++  const ready = prepared.filter((image) => image.ready && image.storedAssetId !== null);
++  if (ready.length === 0) return {};
++  const ids = ready.map((image) => image.storedAssetId);
++  return { [shape.argument]: shape.multiple ? ids : ids[0] };
++}
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/mcp/RobloxToolSchemas.ts b/app-bloxbot-ai-main/electron/visual-engine/mcp/RobloxToolSchemas.ts
+index 0d889ef..654f021 100644
+--- a/app-bloxbot-ai-main/electron/visual-engine/mcp/RobloxToolSchemas.ts
++++ b/app-bloxbot-ai-main/electron/visual-engine/mcp/RobloxToolSchemas.ts
+@@ -66,6 +66,7 @@ export const KNOWN_STUDIO_TOOLS: Readonly<Record<string, KnownToolDefinition>> =
+   },
+ 
+   // Studio and playtesting
++  
+   list_roblox_studios: {
+     category: "studio",
+     description: "List connected Roblox Studio instances.",
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/planner/SceneSectionPlanner.ts b/app-bloxbot-ai-main/electron/visual-engine/planner/SceneSectionPlanner.ts
+new file mode 100644
+index 0000000..619578f
+--- /dev/null
++++ b/app-bloxbot-ai-main/electron/visual-engine/planner/SceneSectionPlanner.ts
+@@ -0,0 +1,238 @@
++import type {
++  BoundingBox3D,
++  SceneSection,
++  SceneSectionSummary,
++  SectionPurpose,
++  VisualScenePlan,
++} from "./VisualPlanTypes";
++
++/**
++ * Upper bounds for a single `generate_scene` operation. Studio's scene generation
++ * degrades badly on very large volumes, so a plan is always split into sections
++ * that stay inside these budgets rather than issuing one uncontrolled operation.
++ */
++export const MAX_SECTION_FOOTPRINT_STUDS = 320;
++export const MAX_SECTION_HEIGHT_STUDS = 90;
++
++/** Realism levels that change how much a plan is allowed to invent at once. */
++const DENSE_PLAN_REALISM = new Set(["photorealistic", "semi_realistic"]);
++
++export interface SectionPlanningInput {
++  planId: string;
++  description: string;
++  dimensions: BoundingBox3D;
++  /** Scope selected by the visual planner, which decides how sections are cut. */
++  scope: "complete_scene" | "interior" | "open_area";
++  realismLevel: string;
++  /** True when the request stays close enough to a one-off study to need no grid. */
++  singleArea: boolean;
++  containerRoot: string;
++  supportingAssets: readonly string[];
++  /** Human-facing prompt for one section, from the prompt intelligence layer. */
++  promptFor(section: SceneSectionDraft): string;
++}
++
++/** Mutable description of a section before its prompt is rendered. */
++export interface SceneSectionDraft {
++  label: string;
++  purpose: SectionPurpose;
++  bounds: BoundingBox3D;
++  position: [number, number, number];
++  /** Fractional extent of the parent volume this section covers. */
++  row: number;
++  column: number;
++  index: number;
++  total: number;
++}
++
++function boundsFor(
++  centerX: number,
++  centerZ: number,
++  width: number,
++  height: number,
++  depth: number,
++): BoundingBox3D {
++  return {
++    min: [centerX - width / 2, 0, centerZ - depth / 2],
++    max: [centerX + width / 2, height, centerZ + depth / 2],
++    size: [width, height, depth],
++  };
++}
++
++function gridCount(size: number, limit: number): number {
++  return Math.max(1, Math.ceil(size / limit));
++}
++
++/**
++ * Cuts a scene volume into generation sections.
++ *
++ * Deterministic on purpose: the same plan always yields the same sections, so a
++ * retried or resumed job addresses the same content and duplicate detection works.
++ */
++export function planSceneSections(input: SectionPlanningInput): {
++  sections: SceneSection[];
++  sectioning: SceneSectionSummary;
++} {
++  const [width, height, depth] = input.dimensions.size;
++  const originX = input.dimensions.min[0];
++  const originZ = input.dimensions.min[2];
++
++  if (input.scope === "interior") {
++    // Interiors are cut by room volume, not by a plan grid: a house is produced
++    // room by room so each room keeps credible proportions and furniture scale.
++    const roomsAcross = Math.min(3, gridCount(width, 90));
++    const roomsDeep = Math.min(3, gridCount(depth, 110));
++    const columns = Math.max(roomsAcross, 1);
++    const rows = Math.max(roomsDeep, 1);
++    const sectionWidth = width / columns;
++    const sectionDepth = depth / rows;
++    const drafts: SceneSectionDraft[] = [];
++
++    for (let row = 0; row < rows; row += 1) {
++      for (let column = 0; column < columns; column += 1) {
++        const index = drafts.length;
++        const centerX = originX + sectionWidth * (column + 0.5);
++        const centerZ = originZ + sectionDepth * (row + 0.5);
++        drafts.push({
++          label: `Room ${index + 1}`,
++          purpose: "interior_room",
++          bounds: boundsFor(centerX, centerZ, sectionWidth, height, sectionDepth),
++          position: [centerX, height / 2, centerZ],
++          row,
++          column,
++          index,
++          total: rows * columns,
++        });
++      }
++    }
++
++    return {
++      sections: drafts.map((draft) => toSection(input, draft)),
++      sectioning: {
++        rule: "interior_room",
++        purpose: `Split into ${drafts.length} room-scale volumes so each room keeps believable proportions, door scale and furniture spacing.`,
++      },
++    };
++  }
++
++  if (input.singleArea) {
++    const draft: SceneSectionDraft = {
++      label: "Primary area",
++      purpose: input.scope === "open_area" ? "open_area" : "lot",
++      bounds: input.dimensions,
++      position: [
++        input.dimensions.min[0] + width / 2,
++        height / 2,
++        input.dimensions.min[2] + depth / 2,
++      ],
++      row: 0,
++      column: 0,
++      index: 0,
++      total: 1,
++    };
++    return {
++      sections: [toSection(input, draft)],
++      sectioning: {
++        rule: "single_area",
++        purpose:
++          "The requested area fits a single bounded generation operation, so it is generated once inside a fixed bounding box.",
++      },
++    };
++  }
++
++  // Exteriors are cut on a plan grid. Dense realism gets smaller sections because
++  // more detail per square stud means a larger volume would exceed the budget.
++  const limit = DENSE_PLAN_REALISM.has(input.realismLevel)
++    ? Math.floor(MAX_SECTION_FOOTPRINT_STUDS / 2)
++    : MAX_SECTION_FOOTPRINT_STUDS;
++  const columns = gridCount(width, limit);
++  const rows = gridCount(depth, limit);
++  const sectionWidth = width / columns;
++  const sectionDepth = depth / rows;
++  const sectionHeight = Math.min(height, MAX_SECTION_HEIGHT_STUDS);
++  const drafts: SceneSectionDraft[] = [];
++
++  for (let row = 0; row < rows; row += 1) {
++    for (let column = 0; column < columns; column += 1) {
++      const index = drafts.length;
++      const centerX = originX + sectionWidth * (column + 0.5);
++      const centerZ = originZ + sectionDepth * (row + 0.5);
++      drafts.push({
++        label: sectionLabel(row, column, rows, columns),
++        purpose: "block",
++        bounds: boundsFor(centerX, centerZ, sectionWidth, sectionHeight, sectionDepth),
++        position: [centerX, sectionHeight / 2, centerZ],
++        row,
++        column,
++        index,
++        total: rows * columns,
++      });
++    }
++  }
++
++  return {
++    sections: drafts.map((draft) => toSection(input, draft)),
++    sectioning: {
++      rule: "section_grid",
++      purpose: `Split into a ${columns}x${rows} grid of bounded volumes (no larger than ${limit} studs across) so each section generates predictably instead of attempting the whole environment in one operation.`,
++    },
++  };
++}
++
++function sectionLabel(row: number, column: number, rows: number, columns: number): string {
++  const vertical = ["north", "central", "south", "outer north", "outer south"][row] ?? `row ${row + 1}`;
++  const horizontal =
++    ["west", "middle", "east", "outer west", "outer east"][column] ?? `column ${column + 1}`;
++  if (rows === 1) return `${capitalize(horizontal)} strip`;
++  if (columns === 1) return `${capitalize(vertical)} strip`;
++  return `${capitalize(vertical)} ${horizontal} block`;
++}
++
++function capitalize(value: string): string {
++  return value.charAt(0).toUpperCase() + value.slice(1);
++}
++
++function toSection(input: SectionPlanningInput, draft: SceneSectionDraft): SceneSection {
++  const requirementIds = [
++    "studio_target_verified",
++    "existing_children_preserved",
++    "bounding_box_respected",
++    "user_approval",
++  ] as const;
++
++  return {
++    id: `${input.planId}_sec${String(draft.index + 1).padStart(2, "0")}`,
++    label: draft.label,
++    order: draft.index,
++    purpose: draft.purpose,
++    bounds: draft.bounds,
++    position: draft.position,
++    containerPath: `${input.containerRoot}.${sanitizeName(draft.label)}`,
++    prompt: input.promptFor(draft),
++    supportingAssets: [...input.supportingAssets],
++    requireUserApproval: true,
++    validationRequirements: [...requirementIds],
++  };
++}
++
++/**
++ * Studio instance names are also Luau identifiers in paths and must not contain
++ * separators or control characters.
++ */
++export function sanitizeName(value: string): string {
++  return value
++    .replace(/[^\w\s-]/g, "")
++    .trim()
++    .replace(/\s+/g, "_")
++    .slice(0, 60);
++}
++
++/** Describes a plan's sections as they would appear in Studio. */
++export function describeSections(plan: Pick<VisualScenePlan, "sections">): string {
++  return plan.sections
++    .map(
++      (section) =>
++        `${section.order + 1}. ${section.label} -> ${section.containerPath} (${section.bounds.size.map((value) => Math.round(value)).join(" x ")} studs)`,
++    )
++    .join("\n");
++}
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/planner/VisualPlanTypes.ts b/app-bloxbot-ai-main/electron/visual-engine/planner/VisualPlanTypes.ts
+index 749bf8d..e1d12ea 100644
+--- a/app-bloxbot-ai-main/electron/visual-engine/planner/VisualPlanTypes.ts
++++ b/app-bloxbot-ai-main/electron/visual-engine/planner/VisualPlanTypes.ts
+@@ -184,12 +184,98 @@ export interface VisualQualityReport {
+   recommendations: string[];
+ }
+ 
++export type AssetSearchCategory =
++  | "Model"
++  | "MeshPart"
++  | "Decal"
++  | "Texture"
++  | "Audio"
++  | "Animation";
++
++/**
++ * The Creator Store query a plan would run for a request. Kept beside the plan
++ * types because both the planner output and the search ranker speak it.
++ */
++export interface AssetSearchQuery {
++  keyword: string;
++  assetType: AssetSearchCategory;
++  freeOnly: boolean;
++  /** Relevance keywords sent alongside the main term. */
++  keywords: string[];
++}
++
++/**
++ * Where an object comes from. These are the four tiers of the decision hierarchy;
++ * a plan records the tier it chose so the asset mix stays auditable and never
++ * silently collapses into primitive-part construction.
++ */
++export type AssetProvenance =
++  | "creator_store_search"
++  | "local_library"
++  | "roblox_ai_generation"
++  | "blender_bridge"
++  | "modular_kit";
++
++/**
++ * A goal that has to be met when a chosen strategy runs. The planner states
++ * measurable obligations so callers can check the result instead of trusting it.
++ */
++export type PlanValidationRequirement =
++  | "studio_target_verified"
++  | "existing_children_preserved"
++  | "user_approval"
++  | "script_security_inspection"
++  | "bounding_box_respected"
++  | "collision_fidelity_set";
++
++/** How a scene plan was cut into generation sections. */
++export interface SceneSectionSummary {
++  /** Which sectioning rule ran: room height, section grid, or single open area. */
++  rule: "interior_room" | "section_grid" | "single_area";
++  purpose: string;
++}
++
++export type SectionPurpose =
++  | "open_area"
++  | "lot"
++  | "block"
++  | "interior_room"
++  | "ground_plane";
++
++/**
++ * One spatial slice of a scene. Every section carries its own bounding box,
++ * position and placement instructions so it can execute separately.
++ */
++export interface SceneSection {
++  id: string;
++  label: string;
++  /** Index in reading order; sections are generated in this order. */
++  order: number;
++  purpose: SectionPurpose;
++  bounds: BoundingBox3D;
++  /** World position of the section's center, in studs. */
++  position: [number, number, number];
++  /** Folder the section's content should be grouped under once generated. */
++  containerPath: string;
++  prompt: string;
++  referenceImages?: string[];
++  supportingAssets: string[];
++  requireUserApproval: boolean;
++  validationRequirements: PlanValidationRequirement[];
++  /** Set once the owning job has started or completed. */
++  generationJobId?: string;
++}
++
+ export interface VisualScenePlan {
+   id: string;
+   title: string;
+   description: string;
+   realismLevel: RealismLevel;
+   dimensions: BoundingBox3D;
++  /** The split decision for this scene, so callers never re-derive it. */
++  sectioning: SceneSectionSummary;
++  /** Every section the scene is generated in, in generation order. */
++  sections: SceneSection[];
+   environment: EnvironmentSpecification;
+   buildings: BuildingSpecification[];
+   assetRequests: VisualAssetRequest[];
+@@ -198,5 +284,21 @@ export interface VisualScenePlan {
+   vfx: VFXSpecification[];
+   audio: AudioSpecification[];
+   qualityReport: VisualQualityReport;
++  /** Requirements for the experience itself, kept apart from its assets. */
++  gameplayRequirements: string[];
++  performanceRequirements: string[];
+   createdAt: number;
+ }
++
++/** Result of resolving a plan against live capabilities. */
++export interface PlanResolutionSummary {
++  planId: string;
++  totalRequests: number;
++  /** Requests per chosen strategy, for detecting primitive-part overuse. */
++  strategyCounts: Record<AssetDecisionStrategy, number>;
++  /** Objects left with no better option than primitive Parts. */
++  primitivePartOnlyRequests: number;
++  unresolvedRequests: string[];
++  /** True when at least one request is handled by anything other than primitives. */
++  visualStrategyApplied: boolean;
++}
+diff --git a/app-bloxbot-ai-main/electron/visual-engine/planner/VisualScenePlanner.ts b/app-bloxbot-ai-main/electron/visual-engine/planner/VisualScenePlanner.ts
+index aae89e2..4611ae0 100644
+--- a/app-bloxbot-ai-main/electron/visual-engine/planner/VisualScenePlanner.ts
++++ b/app-bloxbot-ai-main/electron/visual-engine/planner/VisualScenePlanner.ts
+@@ -18,6 +18,7 @@ import {
+   validateBuildingComposition,
+   validateEnvironmentComposition,
+ } from "./RealisticEnvironmentRules";
++import { planSceneSections } from "./SceneSectionPlanner";
+ import { enhanceVisualPrompt } from "./VisualPromptIntelligence";
+ 
+ export interface ScenePlanningOptions {
+@@ -258,12 +259,31 @@ export class VisualScenePlanner {
+       ],
+     };
+ 
++    const isInterior = /\b(interior|room|house|apartment|home|building interior)\b/.test(lower);
++    const isOpenArea = /\b(forest|wilderness|island|park|field|desert|mountain|landscape)\b/.test(lower);
++    const sectionPlan = planSceneSections({
++      planId: id,
++      description,
++      dimensions,
++      scope: isInterior ? "interior" : isOpenArea ? "open_area" : "complete_scene",
++      realismLevel,
++      singleArea: isOpenArea && dimensions.size[0] <= 320 && dimensions.size[2] <= 320,
++      containerRoot: "Workspace.GeneratedScene",
++      supportingAssets: assetRequests.map((request) => request.name),
++      promptFor: (section) => enhanceVisualPrompt(
++        `${description}. Generate only ${section.label} within the supplied bounding box; do not create content outside it.`,
++        isInterior ? "interiors" : isOpenArea ? "nature" : "urban",
++      ).enhancedPrompt,
++    });
++
+     return {
+       id,
+       title: description.slice(0, 48),
+       description,
+       realismLevel,
+       dimensions,
++      sectioning: sectionPlan.sectioning,
++      sections: sectionPlan.sections,
+       environment,
+       buildings,
+       assetRequests,
+@@ -290,6 +310,11 @@ export class VisualScenePlanner {
+         },
+       ],
+       qualityReport,
++      gameplayRequirements: [],
++      performanceRequirements: [
++        `Keep estimated triangle count at or below ${maxRecommended.toLocaleString()} per scene plan.`,
++        ...(estimatedTriangles > 80_000 ? ["Enable streaming for the generated environment."] : []),
++      ],
+       createdAt: Date.now(),
+     };
+   }
+diff --git a/app-bloxbot-ai-main/src/lib/notifications.ts b/app-bloxbot-ai-main/src/lib/notifications.ts
+index 25a90f9..f333879 100644
+--- a/app-bloxbot-ai-main/src/lib/notifications.ts
++++ b/app-bloxbot-ai-main/src/lib/notifications.ts
+@@ -56,7 +56,7 @@ const ALL_KINDS: NotificationKinds = { finished: true, waiting: true, failed: tr
+ let enabledKinds: NotificationKinds = ALL_KINDS;
+ let soundEnabled = true;
+ let nextSystemId = 0;
+-let unsubscribeFromClicks: (() => void) | undefined;
++let clickListenerRegistered = false;
+ const clickHandlers = new Map<string, () => void>();
+ 
+ export function setNotificationPreferences(kinds: NotificationKinds, sound: boolean): void {
+@@ -130,10 +130,13 @@ function showSystem(name: string, title: string, options: SystemOptions): Promis
+   if (clickHandlers.size > MAX_CLICK_HANDLERS) {
+     clickHandlers.delete(clickHandlers.keys().next().value as string);
+   }
+-  unsubscribeFromClicks ??= desktop.onSystemNotificationClick((clickedId) => {
+-    clickHandlers.get(clickedId)?.();
+-    clickHandlers.delete(clickedId);
+-  });
++  if (!clickListenerRegistered) {
++    clickListenerRegistered = true;
++    desktop.onSystemNotificationClick((clickedId) => {
++      clickHandlers.get(clickedId)?.();
++      clickHandlers.delete(clickedId);
++    });
++  }
+   return desktop.showSystemNotification({ id, title, body: options.body ?? "" }).then(
+     (shown) => {
+       if (shown) {
+diff --git a/app-bloxbot-ai-main/src/providers/PreferencesProvider.tsx b/app-bloxbot-ai-main/src/providers/PreferencesProvider.tsx
+index 72495c8..6dfcc10 100644
+--- a/app-bloxbot-ai-main/src/providers/PreferencesProvider.tsx
++++ b/app-bloxbot-ai-main/src/providers/PreferencesProvider.tsx
+@@ -167,7 +167,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
+     detailedAnalyticsEnabledRef.current = detailedEnabled;
+     setDetailedAnalyticsEnabledState(detailedEnabled);
+     setDetailedAnalyticsCollection(detailedEnabled);
+-  }, [configData, setDetailedAnalyticsEnabled]);
++  }, [configData, setDetailedAnalyticsEnabled, applyNotifications]);
+ 
+   // Restore a valid last-used model and clear selections whose provider disconnected.
+   useEffect(() => {
+diff --git a/app-bloxbot-ai-main/src/test/studioMcpBroker.test.ts b/app-bloxbot-ai-main/src/test/studioMcpBroker.test.ts
+index f3f3e04..1baf444 100644
+--- a/app-bloxbot-ai-main/src/test/studioMcpBroker.test.ts
++++ b/app-bloxbot-ai-main/src/test/studioMcpBroker.test.ts
+@@ -32,6 +32,25 @@ const tools: Tool[] = [
+   },
+ ];
+ 
++const rollbackTools: Tool[] = [
++  "script_read",
++  "multi_edit",
++  "execute_luau",
++  "list_roblox_studios",
++].map((name) => ({
++  name,
++  description: `${name} for rollback tests`,
++  inputSchema: {
++    type: "object",
++    properties: {
++      studio_id: { type: "string" },
++      script_path: { type: "string" },
++      code: { type: "string" },
++      datamodel_type: { type: "string" },
++    },
++  },
++}));
++
+ function fakeUpstream(overrides: Partial<StudioMcpUpstream> = {}): StudioMcpUpstream {
+   return {
+     listTools: vi.fn().mockResolvedValue({ tools }),
+@@ -357,8 +376,16 @@ describe("Studio MCP startup (#106)", () => {
+     let source = "print('before')";
+     const calls: string[] = [];
+     const upstream = fakeUpstream({
++      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
+       callTool: vi.fn(async (name, args) => {
+-        calls.push(name);
++        if (name !== "list_roblox_studios") calls.push(name);
++        if (name === "list_roblox_studios") {
++          return {
++            content: [
++              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
++            ],
++          };
++        }
+         if (name === "script_read") return { content: [{ type: "text", text: source }] };
+         if (name === "multi_edit") {
+           source = "print('after')";
+@@ -421,7 +448,15 @@ describe("Studio MCP startup (#106)", () => {
+   it("refuses a rollback if Studio's script source changed after the edit", async () => {
+     let source = "print('before')";
+     const upstream = fakeUpstream({
++      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
+       callTool: vi.fn(async (name) => {
++        if (name === "list_roblox_studios") {
++          return {
++            content: [
++              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
++            ],
++          };
++        }
+         if (name === "script_read") return { content: [{ type: "text", text: source }] };
+         if (name === "multi_edit") {
+           source = "print('after')";
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 9b60ae1..67dfa78 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -6,4 +6,220 @@ settings:
+ 
+ importers:
+ 
+-  .: {}
++  .:
++    dependencies:
++      typescript:
++        specifier: ^7.0.2
++        version: 7.0.2
++
++packages:
++
++  '@typescript/typescript-aix-ppc64@7.0.2':
++    resolution: {integrity: sha512-MTKKkWB7p/0E9xi1d1tHtZ5PiLkGEMIq88pK2CubZjOsLtYTLqhgIgi6zepFa+9GHZ6h05NMCkQxGKiPXMxXtQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [ppc64]
++    os: [aix]
++
++  '@typescript/typescript-darwin-arm64@7.0.2':
++    resolution: {integrity: sha512-gowzar9MwS/aRWp6f3a4KUqzRjAZjOsmGNCM6LcTgXum+dBfgsBVMN+AgvOCCbguXyick6LJhpBszxMebJ8syA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [darwin]
++
++  '@typescript/typescript-darwin-x64@7.0.2':
++    resolution: {integrity: sha512-SZ9xZInqApNlNGc9s0W1VSsktYSOe9cFqNOIqmN1Gs8SmkjKZYFt017G4VwPxASInODuAdbTW7sXiFUf893RgA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [darwin]
++
++  '@typescript/typescript-freebsd-arm64@7.0.2':
++    resolution: {integrity: sha512-W5NH4y/J0plIIS5b2xvTEkU7JFxyqdMAOgf+Ilhl0vHQXKO5dZoxd+C/jEtq56c4F3wk71RB4BMRQ2XdI+bwYQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [freebsd]
++
++  '@typescript/typescript-freebsd-x64@7.0.2':
++    resolution: {integrity: sha512-UMGDx5sTpzNw3WiPebH7l90IWfJggEd+egHt/q6p7/Cm3zqoV7VxkGXt+3DxPIw8CcmvAB0j3sVVfbhX+M4Tpw==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [freebsd]
++
++  '@typescript/typescript-linux-arm64@7.0.2':
++    resolution: {integrity: sha512-Qh4eU4/y3yDjnfjjyPYihMj5/ODIlmt+Bzu17OI+fiSRDW57QmU5SiN63exPRNJPKUzcc1INa1NXdrJ+MqHjUQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [linux]
++
++  '@typescript/typescript-linux-arm@7.0.2':
++    resolution: {integrity: sha512-gffT3xPz9sR7j/YJExkyPntrI0P2EP9XbOyWzth2/Gs0RstK+90RBcO0ncXoXy/beYll1SXw846Nf2zdnEz0QQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm]
++    os: [linux]
++
++  '@typescript/typescript-linux-loong64@7.0.2':
++    resolution: {integrity: sha512-uEHck9i8hoAzXPiYRib1O7miOnz23SxIeVl6F4LXox+qov1K35jHcEW6VHKvZI+pyvl7fZEP4MCU5LYvIq1GuQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [loong64]
++    os: [linux]
++
++  '@typescript/typescript-linux-mips64el@7.0.2':
++    resolution: {integrity: sha512-R4KvAMnE43W5Qeqb0Ly56O3mWMWIAgsMyz36DCaycd5nbg/9kzm0liw3JocfRqyJY0KPmzFjbswozXyW0DnIYA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [mips64el]
++    os: [linux]
++
++  '@typescript/typescript-linux-ppc64@7.0.2':
++    resolution: {integrity: sha512-DORx5b3sd/4S7eayxm4FQv+A7CrkUIGRaHiwI8oiHTAI1fAPWhF4J0vAlkC8biAlHSVVwxMQ3tjZ2/DVbnQiiA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [ppc64]
++    os: [linux]
++
++  '@typescript/typescript-linux-riscv64@7.0.2':
++    resolution: {integrity: sha512-wf0jqEDOjrPRnKwYRyyJDRo11KMbvMFrU+q4zqKyChODBzvlkbhNQfKvLxQCcwTpdDaXSHZTVuh0JoCrKCUMHQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [riscv64]
++    os: [linux]
++
++  '@typescript/typescript-linux-s390x@7.0.2':
++    resolution: {integrity: sha512-IkwJc3L7yhytWd/ewjyxNDfOmswCm9GWMJT/ue/dU4aZNbwZeYAetq42VyLmsmSjvoX7z74X6ZaYCtzAr0EuGw==}
++    engines: {node: '>=16.20.0'}
++    cpu: [s390x]
++    os: [linux]
++
++  '@typescript/typescript-linux-x64@7.0.2':
++    resolution: {integrity: sha512-EYdf2cNg7rgCWJnxCdJ+F3V39O8ihb37eHAu1LK8oAFizgTQbPOK7zHHXbPt8rX24COqODXeI3sIf0fCXG7H/A==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [linux]
++
++  '@typescript/typescript-netbsd-arm64@7.0.2':
++    resolution: {integrity: sha512-+polYF4MF04aPpO5FTkHran9yUQDSXqy5GiSDKpsll5jy3l3+g9QLhpf39T+ePtefhXLOGrLl0QIjkQP6VnelA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [netbsd]
++
++  '@typescript/typescript-netbsd-x64@7.0.2':
++    resolution: {integrity: sha512-8YIT0EHM/3dq10ZOVF/A7pc/YSMtbcecct4rWtexrnSCHOPcpC2KTLXfTCR6vDpnSiY12heNb1GiN/wu+T/FyA==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [netbsd]
++
++  '@typescript/typescript-openbsd-arm64@7.0.2':
++    resolution: {integrity: sha512-APT8+ClYnuYm1u9+kgGXoMj2VzWzcymwh2gNSQVySHfkRDGOTVkoWLjCmOQSaO+PoqQ57B0flRp9SA+7GnnkzQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [openbsd]
++
++  '@typescript/typescript-openbsd-x64@7.0.2':
++    resolution: {integrity: sha512-yX7s+Q0Dln0Dt9tEzZsAjXXR/+ytBM7AlglaqyeMPxQszJ1JhlJdZ6jLA+IzldHtflX81em7lDao1xXu+aRRkg==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [openbsd]
++
++  '@typescript/typescript-sunos-x64@7.0.2':
++    resolution: {integrity: sha512-dLJDGaLZ1D4HPQn62u1n8mBDkJREwMsAkCdkwd4Ieqw+x3TUyTsqY0YiBCtE6H6OzzgGk3iuZ3vFWRS+E8/d1g==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [sunos]
++
++  '@typescript/typescript-win32-arm64@7.0.2':
++    resolution: {integrity: sha512-Gyl1Vy6OsWesLzmq+EP0Fb7b4Nid5232AvcA2SFcdYreldpNtYFFofPjnt62y9hQy7VTaZp65ICJjuAQRaVcIQ==}
++    engines: {node: '>=16.20.0'}
++    cpu: [arm64]
++    os: [win32]
++
++  '@typescript/typescript-win32-x64@7.0.2':
++    resolution: {integrity: sha512-0BQ3HkAHHlKLSp1qRvf3SUhGpGsDuhB/jgFw75guyqbxJqEaS0Cw/VFO8i2nHglJUzQCRtMMR/IBAKE3ETMC4g==}
++    engines: {node: '>=16.20.0'}
++    cpu: [x64]
++    os: [win32]
++
++  typescript@7.0.2:
++    resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
++    engines: {node: '>=16.20.0'}
++    hasBin: true
++
++snapshots:
++
++  '@typescript/typescript-aix-ppc64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-darwin-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-darwin-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-freebsd-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-freebsd-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-arm@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-loong64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-mips64el@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-ppc64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-riscv64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-s390x@7.0.2':
++    optional: true
++
++  '@typescript/typescript-linux-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-netbsd-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-netbsd-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-openbsd-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-openbsd-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-sunos-x64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-win32-arm64@7.0.2':
++    optional: true
++
++  '@typescript/typescript-win32-x64@7.0.2':
++    optional: true
++
++  typescript@7.0.2:
++    optionalDependencies:
++      '@typescript/typescript-aix-ppc64': 7.0.2
++      '@typescript/typescript-darwin-arm64': 7.0.2
++      '@typescript/typescript-darwin-x64': 7.0.2
++      '@typescript/typescript-freebsd-arm64': 7.0.2
++      '@typescript/typescript-freebsd-x64': 7.0.2
++      '@typescript/typescript-linux-arm': 7.0.2
++      '@typescript/typescript-linux-arm64': 7.0.2
++      '@typescript/typescript-linux-loong64': 7.0.2
++      '@typescript/typescript-linux-mips64el': 7.0.2
++      '@typescript/typescript-linux-ppc64': 7.0.2
++      '@typescript/typescript-linux-riscv64': 7.0.2
++      '@typescript/typescript-linux-s390x': 7.0.2
++      '@typescript/typescript-linux-x64': 7.0.2
++      '@typescript/typescript-netbsd-arm64': 7.0.2
++      '@typescript/typescript-netbsd-x64': 7.0.2
++      '@typescript/typescript-openbsd-arm64': 7.0.2
++      '@typescript/typescript-openbsd-x64': 7.0.2
++      '@typescript/typescript-sunos-x64': 7.0.2
++      '@typescript/typescript-win32-arm64': 7.0.2
++      '@typescript/typescript-win32-x64': 7.0.2

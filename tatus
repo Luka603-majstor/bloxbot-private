@@ -1,0 +1,22 @@
+* [33m8f0d0eb[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mbackup-my-custom-bloxbot[m[33m)[m Backup custom BloxBot features before Blender integration
+ [31m\[m 
+  * [33mdfb27ac[m[33m ([m[1;32mmaster[m[33m)[m freekit-prompt:umw6qr2yt1uvzu
+* [33m40c36bc[m[33m ([m[1;33mtag: [m[1;33mv0.15.1[m[33m, [m[1;31mupstream/main[m[33m, [m[1;31mupstream/HEAD[m[33m)[m Date v0.15.1 for the day it ships
+* [33m28ba1ab[m Release v0.15.1 (#155)
+* [33m5e14731[m[33m ([m[1;33mtag: [m[1;33mv0.15.0[m[33m)[m Release v0.15.0 (#147)
+* [33m90db613[m[33m ([m[1;33mtag: [m[1;33mv0.14.0[m[33m)[m Prepare v0.14.0 (#142)
+* [33ma30fc21[m Rework the Explorer for big places, add object editing, Instructions and notification controls (#141)
+* [33ma9fa2e8[m Connect Claude Agent, keep other setups out, fix object properties and link objects in chat (#140)
+* [33m2039f04[m Add goal controls, task pill and a desktop type scale (#139)
+* [33m6f3c03e[m Move to OpenCode 2, slim the app, and add notifications and a system prompt (#138)
+[32m|[m * [33m97c6bcb[m[33m ([m[1;31mupstream/feat/ci-umbrella-branches[m[33m)[m ci: ENG-1814 run CI on pull requests into umbrella branches
+[32m|[m[32m/[m  
+* [33me95ddb5[m[33m ([m[1;33mtag: [m[1;33mv0.13.7[m[33m)[m Prepare v0.13.7 (#127)
+* [33mafcd6ba[m Sign the Windows build with Azure Artifact Signing (#126)
+* [33md1e6e3d[m[33m ([m[1;33mtag: [m[1;33mv0.13.6[m[33m)[m Prepare v0.13.6 (#125)
+* [33m262c7ca[m Retry and explain OpenCode installs that Windows blocks (#124)
+* [33m1aa60da[m[33m ([m[1;33mtag: [m[1;33mv0.13.5[m[33m)[m Prepare v0.13.5 (#123)
+* [33m88936e5[m Explorer generation errors, StudioMCP.exe lookup, programs cache race and playtest retry (#121)
+* [33m1a80153[m Install a pinned OpenCode when GitHub's release API fails, and report why OpenCode stops at startup (#122)
+* [33m474a02b[m Explorer: fall back to the client data model when Studio can't reach the server (#120)
+* [33m73805b9[m Revert "Add `pullfrog.yml` workflow"

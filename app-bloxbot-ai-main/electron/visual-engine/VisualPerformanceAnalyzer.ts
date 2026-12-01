@@ -53,7 +53,7 @@ export const VISUAL_PERFORMANCE_TARGETS: Record<
 export const visualPerformanceAnalysisTool: Tool = {
   name: VISUAL_PERFORMANCE_ANALYSIS_TOOL_NAME,
   description:
-    "Run a bounded read-only Luau probe against a selected Studio instance and optional Workspace path. Reports measured instance, mesh, script, physics, material, effect, sound, and streaming counts; triangle/draw-call/texture data is reported as unavailable unless another verified source provides it.",
+    "Run a bounded read-only Luau probe against a selected Studio instance and optional Workspace path. Compares measured counts with the previous successful snapshot for that exact Studio and scope during this BloxBot session. Reports instance, mesh, script, physics, material, effect, sound, and streaming counts; triangle/draw-call/texture data is unavailable unless another verified source provides it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -102,6 +102,24 @@ interface PerformanceMetrics {
   uniqueMaterialCount: number;
   streamingEnabled: boolean;
 }
+
+export interface PerformanceSnapshot {
+  studioId: string;
+  scope: string;
+  observedAt: string;
+  metrics: PerformanceMetrics;
+}
+
+const MEASURED_REGRESSION_FIELDS = [
+  "partCount",
+  "unanchoredPartCount",
+  "enabledParticleEmitterCount",
+  "aggregateEnabledParticleRate",
+  "enabledBeamCount",
+  "enabledTrailCount",
+  "lightCount",
+  "playingSoundCount",
+] as const;
 
 const MAX_VISITED_INSTANCES = 200_000;
 const PERFORMANCE_NUMBER_FIELDS = [
@@ -347,6 +365,7 @@ export async function analyzeVisualPerformance(
   args: Record<string, unknown>,
   studioTools: readonly Tool[],
   callTool: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>,
+  baseline?: PerformanceSnapshot,
 ): Promise<CallToolResult> {
   const allowed = new Set(["studio_id", "quality_profile", "scope_path"]);
   if (Object.keys(args).some((key) => !allowed.has(key))) {
@@ -421,6 +440,46 @@ export async function analyzeVisualPerformance(
     );
   }
 
+  const observedAt = new Date().toISOString();
+  const comparableBaseline =
+    baseline?.studioId === args.studio_id && baseline.scope === observed.scope
+      ? baseline
+      : undefined;
+  const comparison = comparableBaseline
+    ? {
+        status: "compared" as const,
+        scope: observed.scope,
+        baselineObservedAt: comparableBaseline.observedAt,
+        currentObservedAt: observedAt,
+        counts: Object.fromEntries(
+          PERFORMANCE_NUMBER_FIELDS.map((field) => [
+            field,
+            {
+              before: comparableBaseline.metrics[field],
+              after: observed.metrics[field],
+              delta: observed.metrics[field] - comparableBaseline.metrics[field],
+            },
+          ]),
+        ),
+        measuredRegressions: MEASURED_REGRESSION_FIELDS.flatMap((field) =>
+          observed.metrics[field] > comparableBaseline.metrics[field]
+            ? [
+                {
+                  metric: field,
+                  before: comparableBaseline.metrics[field],
+                  after: observed.metrics[field],
+                  delta: observed.metrics[field] - comparableBaseline.metrics[field],
+                },
+              ]
+            : [],
+        ),
+      }
+    : {
+        status: "no_comparable_baseline" as const,
+        reason:
+          "No earlier successful measurement for this exact Studio and scope is available in this BloxBot session.",
+      };
+
   return {
     content: [
       {
@@ -430,14 +489,17 @@ export async function analyzeVisualPerformance(
             readOnly: true,
             qualityProfile,
             scope: observed.scope,
-            observedAt: new Date().toISOString(),
+            observedAt,
             metrics: observed.metrics,
+            comparison,
             heuristicTargets: {
               ...targets,
               scopeNote: "Guidance targets for a generated section, not Roblox platform limits.",
             },
             warnings,
             limitations: [
+              "Comparison baselines are in-memory observations from the same Studio/scope in this BloxBot session; they are not persisted across restarts.",
+              "Measured count increases are regression signals for review, not proof of slower runtime performance.",
               "Roblox runtime inspection does not expose triangle counts, draw calls, texture dimensions, or active event-connection counts.",
               "Script-container count is not a count of currently executing scripts.",
               "StreamingEnabled is reported from Workspace; streaming compatibility still requires playtesting.",
@@ -450,4 +512,38 @@ export async function analyzeVisualPerformance(
       },
     ],
   };
+}
+
+export function performanceSnapshotFromResult(
+  studioId: string,
+  result: CallToolResult,
+): PerformanceSnapshot | null {
+  if (result.isError === true || !studioId.trim()) return null;
+  const text = result.content
+    .filter((part): part is Extract<(typeof result.content)[number], { type: "text" }> => part.type === "text")
+    .map((part) => part.text)
+    .join("\n")
+    .trim();
+  if (!text) return null;
+  try {
+    const report: unknown = JSON.parse(text);
+    if (
+      !isRecord(report) ||
+      typeof report.scope !== "string" ||
+      typeof report.observedAt !== "string" ||
+      !Number.isFinite(Date.parse(report.observedAt)) ||
+      !isRecord(report.metrics) ||
+      !isPerformanceMetrics(report.metrics)
+    ) {
+      return null;
+    }
+    return {
+      studioId,
+      scope: report.scope,
+      observedAt: report.observedAt,
+      metrics: report.metrics,
+    };
+  } catch {
+    return null;
+  }
 }

@@ -95,12 +95,25 @@ describe("advanced 3D modeling MCP planner", () => {
     const result = validateModelGeometryTool({
       expected_dimensions: [4, 4, 4],
       observed_bounds: { min: [-2, 0, -2], max: [2, 4, 2] },
+      expected_pivot: [0, 0, 0],
+      observed_pivot: [0, 0, 0],
       expected_ground_y: 0,
       expected_materials: ["brick"],
       observed_materials: ["brick"],
       component_bounds: [{ id: "body", bounds: { min: [-2, 0, -2], max: [2, 4, 2] } }],
+      collision_checks: [
+        {
+          component_id: "body",
+          expected: { can_collide: true, can_touch: true, can_query: true },
+          observed: { can_collide: true, can_touch: true, can_query: true },
+        },
+      ],
+      expected_hierarchy: ["Workspace.Model", "Workspace.Model.Body"],
+      observed_hierarchy: ["Workspace.Model", "Workspace.Model.Body"],
       attachment_checks: [],
       forbidden_overlaps: [],
+      triangle_count: 100,
+      triangle_budget: 200,
     });
     expect(MODEL_GEOMETRY_VALIDATION_TOOL_NAME).toBe("bloxbot_validate_model_geometry");
     expect(result.isError).not.toBe(true);
@@ -108,7 +121,27 @@ describe("advanced 3D modeling MCP planner", () => {
     if (!text || text.type !== "text") throw new Error("Missing geometry validation output.");
     expect(JSON.parse(text.text)).toMatchObject({
       status: "passed",
+      productionReadiness: "blocked_visual_review",
       visualInspection: "not_performed",
+      visualInspectionRequired: true,
+      checks: expect.arrayContaining([
+        expect.objectContaining({ id: "pivot", status: "passed" }),
+        expect.objectContaining({ id: "collision", status: "passed" }),
+        expect.objectContaining({ id: "hierarchy", status: "passed" }),
+        expect.objectContaining({ id: "triangle-budget", status: "passed" }),
+      ]),
+    });
+    const incomplete = validateModelGeometryTool({
+      expected_dimensions: [4, 4, 4],
+      observed_bounds: { min: [-2, 0, -2], max: [2, 4, 2] },
+    });
+    const incompleteText = incomplete.content.find((part) => part.type === "text");
+    if (!incompleteText || incompleteText.type !== "text") {
+      throw new Error("The incomplete geometry validator returned no report.");
+    }
+    expect(JSON.parse(incompleteText.text)).toMatchObject({
+      status: "incomplete",
+      productionReadiness: "blocked_visual_review",
     });
     expect(
       validateModelGeometryTool({ expected_dimensions: [1, 1, 1], observed_bounds: {} }),

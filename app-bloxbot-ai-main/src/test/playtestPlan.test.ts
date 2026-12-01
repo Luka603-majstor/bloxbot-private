@@ -62,5 +62,10 @@ describe("playtest plan helpers", () => {
     expect(prompt).toContain("[verified] shop-exists");
     expect(prompt).toContain("[needs_user_playtest] purchase-works");
     expect(prompt).toContain("do not claim a check passed without observing it");
+    expect(prompt).toContain("update the task pipeline");
+    expect(prompt).toContain("Pass, Fail, or Not testable");
+    expect(prompt).toContain("stop play mode if you started it");
+    expect(prompt).toContain("DEVICE AND ACCESSIBILITY MATRIX");
+    expect(prompt).toContain("mark Not testable");
   });
 });

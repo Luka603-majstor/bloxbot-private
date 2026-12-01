@@ -7,6 +7,7 @@ import {
   inspectExplorerNode,
   readHistoryState,
   resetStudioCaches,
+  rollbackExplorerObject,
   selectStudioTarget,
 } from "../../electron/studioQueries";
 
@@ -535,6 +536,30 @@ describe("Studio targets", () => {
         datamodel_type: "Edit",
       });
       expect(code(callTool)).toContain('instance.Name = "Door\\"s"');
+      expect(code(callTool)).toContain("matchingSiblings == 1");
+      expect(code(callTool)).toContain('action = "rename"');
+    });
+
+    it("rolls a unique rename back only while its new name is unchanged", async () => {
+      const callTool: CallStudioTool = vi.fn(async () => json({ restored: true }));
+      await rollbackExplorerObject(
+        callTool,
+        "studio-1",
+        { ...target, action: "rename", name: "Door" },
+        {
+          action: "rename",
+          kind: "name",
+          field: "Name",
+          before: "Part",
+          after: "Door",
+          beforePresent: true,
+          afterPresent: true,
+        },
+      );
+      const source = code(callTool);
+      expect(source).toContain('"Workspace.Door"');
+      expect(source).toContain('if instance.Name ~= "Door" then');
+      expect(source).toContain('instance.Name = "Part"');
     });
 
     it("refuses before changing anything when the object isn't exactly one match", async () => {
@@ -566,6 +591,54 @@ describe("Studio targets", () => {
         'instance["Brightness"] = valueFromText("number", instance["Brightness"], "2\\"")',
       );
       expect(source).not.toContain("Services can't be changed");
+    });
+
+    it("returns an undo snapshot only when Studio reports a reversible changed value", async () => {
+      const undoSnapshot = {
+        action: "setField",
+        kind: "property",
+        field: "Brightness",
+        valueType: "number",
+        before: "1",
+        after: "2",
+        beforePresent: true,
+        afterPresent: true,
+      };
+      const callTool: CallStudioTool = vi.fn(async () => json({ name: "Lighting", undoSnapshot }));
+
+      await expect(
+        editExplorerObject(callTool, "studio-1", {
+          action: "setField",
+          kind: "property",
+          field: "Brightness",
+          value: "2",
+          valueType: "number",
+          path: "game.Lighting",
+          className: "Lighting",
+        }),
+      ).resolves.toEqual({ name: "Lighting", undoSnapshot });
+      expect(code(callTool)).toContain("beforeText ~= afterText");
+      expect(code(callTool)).toContain("valueType = beforeType");
+    });
+
+    it("rolls a field back only if its current value still matches the recorded result", async () => {
+      const callTool: CallStudioTool = vi.fn(async () => json({ restored: true }));
+      await rollbackExplorerObject(callTool, "studio-1", target, {
+        action: "setField",
+        kind: "property",
+        field: "Transparency",
+        valueType: "number",
+        before: "0",
+        after: "0.5",
+        beforePresent: true,
+        afterPresent: true,
+      });
+
+      const source = code(callTool);
+      expect(source).toContain('formatter(currentValue) ~= "0.5"');
+      expect(source).toContain("The field changed after BloxBot edited it");
+      expect(source).toContain('instance["Transparency"] = restoredValue');
+      expect(source).toContain('restoredFormatter(restored) ~= "0"');
     });
 
     it("sets attributes with SetAttribute, and won't create a new one", async () => {
@@ -613,7 +686,8 @@ describe("Studio targets", () => {
         valueType: "Vector3",
       });
       const source = code(callTool);
-      expect(source).toContain('instance:SetAttribute("Speed", Vector3.zero)');
+      expect(source).toContain("local value = Vector3.zero");
+      expect(source).toContain('instance:SetAttribute("Speed", value)');
       expect(source.indexOf('error("This attribute already exists")')).toBeLessThan(
         source.indexOf("instance:SetAttribute"),
       );

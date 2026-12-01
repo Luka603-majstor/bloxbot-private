@@ -85,6 +85,18 @@ function Harness({
     messageIds: messages.map((m) => m.info.id),
     messagesById: Object.fromEntries(messages.map((m) => [m.info.id, m])),
   });
+  queryClient.setQueryData(qk.providers, {
+    all: [
+      {
+        id: "anthropic",
+        name: "Anthropic",
+        env: [],
+        models: { "claude-3.5-sonnet": { id: "claude-3.5-sonnet", name: "Claude 3.5 Sonnet" } },
+      },
+    ],
+    connected: ["anthropic"],
+    default: { anthropic: "claude-3.5-sonnet" },
+  });
   const activeSessionIdRef = useRef<string | null>("active");
   return (
     <QueryClientProvider client={queryClient}>

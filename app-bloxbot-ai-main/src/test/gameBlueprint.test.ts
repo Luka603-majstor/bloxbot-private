@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { type ExplorerNode, type ExplorerTree, verifyExplorerPath } from "@/lib/explorer";
 import {
   gameBlueprintFromMessages,
+  gameBlueprintInstruction,
+  gameGenreAcceptanceChecks,
   hideGameBlueprintMarkup,
   parseGameBlueprint,
   shouldRequestGameBlueprint,
@@ -137,6 +139,18 @@ describe("game blueprint", () => {
     expect(
       shouldRequestGameBlueprint("Design a map with several connected regions and routes."),
     ).toBe(true);
+  });
+
+  it("adds only the applicable genre acceptance checks", () => {
+    expect(gameGenreAcceptanceChecks("Build a round-based arena")).toEqual([
+      {
+        genre: "round-based",
+        checks: expect.arrayContaining([expect.stringContaining("intermission")]),
+      },
+    ]);
+    expect(gameGenreAcceptanceChecks("Create a simulator and tycoon")).toHaveLength(2);
+    expect(gameBlueprintInstruction("Build a polished obby")).toContain("checkpoint activation");
+    expect(gameBlueprintInstruction("Build a puzzle platformer")).not.toContain("quest start");
   });
 
   it("verifies only exact, unique paths with matching classes from the current tree", () => {
