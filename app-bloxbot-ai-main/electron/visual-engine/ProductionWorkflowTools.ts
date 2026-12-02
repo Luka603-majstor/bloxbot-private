@@ -32,6 +32,7 @@ export interface PendingScriptReview {
   id: string;
   studioId: string;
   path: string;
+  action: "created" | "modified";
   summary: string;
   diff: string;
   before: string;
@@ -143,7 +144,7 @@ export function classifyBuildCheckResult(
 export const previewScriptChangeTool: Tool = {
   name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
   description:
-    "Stage a full replacement for an existing Roblox script. BloxBot reads the live source, presents a diff for explicit user approval, verifies that the source has not changed, then applies and verifies the replacement. Use this instead of multi_edit or execute_luau in Edit mode. Requires a recorded build plan.",
+    "Stage a full replacement for an existing Roblox script, or create a new Script, LocalScript, or ModuleScript by supplying script_class. BloxBot presents the full diff for explicit user approval, verifies the live target has not changed, then applies and verifies the source. Use this instead of multi_edit or execute_luau in Edit mode. Requires a recorded build plan.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -152,6 +153,7 @@ export const previewScriptChangeTool: Tool = {
       studio_id: { type: "string", minLength: 1, maxLength: 512 },
       script_path: { type: "string", minLength: 1, maxLength: 2048 },
       new_source: { type: "string", maxLength: 250000 },
+      script_class: { type: "string", enum: ["Script", "LocalScript", "ModuleScript"] },
       summary: { type: "string", maxLength: 500 },
     },
   },

@@ -256,6 +256,7 @@ function makeBridgeEffects(api: DesktopApi): DesktopEffects {
               id: Schema.String,
               studioId: Schema.String,
               path: Schema.String,
+              action: Schema.Literal("created", "modified"),
               summary: Schema.String,
               diff: Schema.String,
               createdAt: Schema.Number,

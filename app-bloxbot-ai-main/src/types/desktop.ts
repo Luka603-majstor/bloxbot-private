@@ -408,6 +408,7 @@ export interface StudioScriptChangeReview {
   id: string;
   studioId: string;
   path: string;
+  action: "created" | "modified";
   summary: string;
   diff: string;
   createdAt: number;

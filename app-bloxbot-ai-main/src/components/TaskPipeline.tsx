@@ -300,7 +300,11 @@ export default function TaskPipeline() {
         ) : null}
         {scriptReviews.map((review) => (
           <article key={review.id} className="mt-2 rounded-md border border-amber-500/40 p-2">
-            <h3 className="text-[11px] font-semibold">Script change needs approval</h3>
+            <h3 className="text-[11px] font-semibold">
+              {review.action === "created"
+                ? "New script needs approval"
+                : "Script change needs approval"}
+            </h3>
             <p className="mt-1 break-all font-mono text-[10px]">{review.path}</p>
             <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 text-[10px] leading-4">
               {review.diff}
@@ -466,7 +470,11 @@ export default function TaskPipeline() {
             const selected = review.studioId === selectedStudioId;
             return (
               <article key={review.id} className="rounded-md border border-amber-500/40 p-2">
-                <h3 className="text-[11px] font-semibold">Script change needs approval</h3>
+                <h3 className="text-[11px] font-semibold">
+                  {review.action === "created"
+                    ? "New script needs approval"
+                    : "Script change needs approval"}
+                </h3>
                 <p className="mt-1 break-all font-mono text-[10px]">{review.path}</p>
                 {review.summary ? (
                   <p className="mt-1 text-[10px] text-muted-foreground">{review.summary}</p>

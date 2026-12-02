@@ -1261,6 +1261,111 @@ describe("Studio MCP startup (#106)", () => {
     });
   });
 
+  it("creates a new script only after preview approval and rechecks the destination", async () => {
+    let source: string | null = null;
+    const newSource = "return 42";
+    const upstream = fakeUpstream({
+      listTools: vi.fn().mockResolvedValue({ tools: rollbackTools }),
+      callTool: vi.fn(async (name, args) => {
+        if (name === "list_roblox_studios") {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ studios: [{ studio_id: "studio-1" }] }) },
+            ],
+          };
+        }
+        if (name === "script_read") {
+          return source === null
+            ? { isError: true, content: [{ type: "text", text: "Script not found" }] }
+            : { content: [{ type: "text", text: source }] };
+        }
+        if (name === "execute_luau") {
+          const code = String(args.code);
+          if (code.includes('return found and "target_exists" or "target_missing"')) {
+            return {
+              content: [
+                { type: "text", text: source === null ? "target_missing" : "target_exists" },
+              ],
+            };
+          }
+          expect(code).toContain('Instance.new("ModuleScript")');
+          expect(code).toContain("target.Name = targetName");
+          source = newSource;
+          return { content: [{ type: "text", text: "Script created" }] };
+        }
+        return { isError: true, content: [{ type: "text", text: "Unexpected tool call" }] };
+      }),
+    });
+    const broker = await startStudioMcpBroker(upstream);
+    cleanups.push(() => broker.close());
+    const client = await connect(broker.info);
+
+    await client.callTool({
+      name: RECORD_BUILD_PLAN_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        project_key: "place:1",
+        tasks: [{ id: "create", title: "Create a module script" }],
+        required_checks: ["luau"],
+      },
+    });
+    await client.callTool({
+      name: UPDATE_BUILD_TASK_TOOL_NAME,
+      arguments: { studio_id: "studio-1", task_id: "create", status: "in_progress" },
+    });
+    const pendingCreate = client.callTool({
+      name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        script_path: "game.ReplicatedStorage.GameConfig",
+        script_class: "ModuleScript",
+        new_source: newSource,
+        summary: "Add the shared game config module",
+      },
+    });
+    let review: Awaited<ReturnType<typeof broker.listPendingScriptReviews>>[number] | undefined;
+    for (let attempt = 0; attempt < 30 && !review; attempt += 1) {
+      review = (await Effect.runPromise(broker.listPendingScriptReviews("studio-1")))[0];
+      if (!review) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(review).toMatchObject({
+      path: "game.ReplicatedStorage.GameConfig",
+      action: "created",
+      diff: "+return 42",
+    });
+    if (!review) throw new Error("Script creation review was not queued.");
+    await Effect.runPromise(broker.decideScriptChangeReview("studio-1", review.id, true));
+
+    const result = await pendingCreate;
+    expect(result.isError).not.toBe(true);
+    expect(source).toBe(newSource);
+    expect(result.content).toContainEqual(
+      expect.objectContaining({
+        type: "text",
+        text: expect.stringContaining("created_and_verified"),
+      }),
+    );
+    expect(result._meta?.bloxbotTimeline).toMatchObject({
+      action: "created",
+      path: "game.ReplicatedStorage.GameConfig",
+      rollbackAvailable: false,
+    });
+
+    const duplicate = await client.callTool({
+      name: PREVIEW_SCRIPT_CHANGE_TOOL_NAME,
+      arguments: {
+        studio_id: "studio-1",
+        script_path: "game.ReplicatedStorage.GameConfig",
+        script_class: "ModuleScript",
+        new_source: "return {}",
+      },
+    });
+    expect(duplicate.isError).toBe(true);
+    expect(duplicate.content).toContainEqual(
+      expect.objectContaining({ type: "text", text: expect.stringContaining("already exists") }),
+    );
+  });
+
   it("invalidates previously passing checks before an approved script write", async () => {
     let source = "print('before')";
     const upstream = fakeUpstream({

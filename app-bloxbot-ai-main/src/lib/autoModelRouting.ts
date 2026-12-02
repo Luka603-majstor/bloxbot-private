@@ -36,7 +36,7 @@ export function rankAutoModels(
     ...active.map(({ model }) => model.cost.input + model.cost.output),
   );
   const promptNeedsReasoning =
-    /\b(build|create|implement|debug|refactor|architect|script|luau|character|animation|environment|game)\b/i.test(
+    /\b(build|create|implement|debug|refactor|architect|script|luau|character|animation|environment|game|calculate|calculation|compute|estimate|measure|dimension|dimensions|optimize|optimization|compare|budget|formula|rate|ratio|percentage|distance|area|volume|scale)\b/i.test(
       prompt,
     ) || prompt.length > 500;
 

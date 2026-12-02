@@ -1435,9 +1435,24 @@ export async function startStudioMcpBroker(
     const studioId = getStudioId(args);
     const path = getScriptPath(args);
     const newSource = args.new_source;
+    const scriptClass = args.script_class;
+    const acceptedScriptClass =
+      scriptClass === "Script" || scriptClass === "LocalScript" || scriptClass === "ModuleScript"
+        ? scriptClass
+        : null;
+    const createNew = scriptClass !== undefined;
+    const action = createNew ? "created" : "modified";
     const summary = typeof args.summary === "string" ? args.summary.slice(0, 500) : "";
     if (!studioId || !path || typeof newSource !== "string") {
       return toolError("A Studio ID, script path, and complete new source are required.");
+    }
+    if (
+      createNew &&
+      scriptClass !== "Script" &&
+      scriptClass !== "LocalScript" &&
+      scriptClass !== "ModuleScript"
+    ) {
+      return toolError("New scripts must use Script, LocalScript, or ModuleScript.");
     }
     if (newSource.length > MAX_SCRIPT_REVIEW_SOURCE_LENGTH) {
       return toolError("The proposed script source exceeds the 250,000-character review limit.");
@@ -1469,6 +1484,9 @@ export async function startStudioMcpBroker(
     ) {
       return toolError("The script path must be a safe dot-notation instance path.");
     }
+    if (createNew && segments.length < 2) {
+      return toolError("A new script path must include an existing parent and a script name.");
+    }
     const readSource = async (): Promise<string | null> => {
       const result = await toolExecutor.callTool(readTool.name, {
         studio_id: studioId,
@@ -1476,12 +1494,55 @@ export async function startStudioMcpBroker(
       });
       return textFromResult(result);
     };
-    const before = await readSource();
+    const inspectDestination = async (): Promise<string | null> => {
+      const parentSegments = segments.slice(0, -1);
+      const targetName = segments[segments.length - 1];
+      if (!targetName) return null;
+      const code = [
+        "local parent = game",
+        `for _, name in ipairs({${parentSegments.map(luauString).join(", ")}}) do`,
+        "  local match = nil",
+        "  for _, child in ipairs(parent:GetChildren()) do",
+        '    if child.Name == name then if match then return "parent_ambiguous" end; match = child end',
+        "  end",
+        '  if not match then return "parent_missing" end',
+        "  parent = match",
+        "end",
+        "local found = false",
+        "for _, child in ipairs(parent:GetChildren()) do",
+        `  if child.Name == ${luauString(targetName)} then if found then return "target_ambiguous" end; found = true end`,
+        "end",
+        'return found and "target_exists" or "target_missing"',
+      ].join("\n");
+      const result = await toolExecutor.callTool(executeTool.name, {
+        studio_id: studioId,
+        datamodel_type: "Edit",
+        code,
+      });
+      return textFromResult(result);
+    };
+    const before = createNew ? "" : await readSource();
     if (before === null) return toolError("Studio could not read the target script source.");
     if (before.length > MAX_SCRIPT_REVIEW_SOURCE_LENGTH) {
       return toolError("The current script source exceeds the 250,000-character review limit.");
     }
-    if (before === newSource) return toolError("The proposed source is identical to the current script.");
+    if (!createNew && before === newSource) {
+      return toolError("The proposed source is identical to the current script.");
+    }
+    if (createNew) {
+      const destination = await inspectDestination();
+      if (destination !== "target_missing") {
+        const reason =
+          destination === "target_exists"
+            ? "A Studio object already exists at the requested script path."
+            : destination === "parent_missing"
+              ? "The new script's parent path does not exist in Studio."
+              : destination === "target_ambiguous" || destination === "parent_ambiguous"
+                ? "The requested script path is ambiguous in Studio."
+                : "Studio could not verify that the requested script path is available.";
+        return toolError(reason);
+      }
+    }
 
     const reviewKey = `${studioId}\0${path}`;
     if (pendingScriptApprovals.has(reviewKey)) {
@@ -1494,8 +1555,14 @@ export async function startStudioMcpBroker(
       id: randomUUID(),
       studioId,
       path,
+      action,
       summary,
-      diff: sourceDiff(before, newSource),
+      diff: createNew
+        ? newSource
+            .split("\n")
+            .map((line) => `+${line}`)
+            .join("\n")
+        : sourceDiff(before, newSource),
       before,
       after: newSource,
       createdAt: Date.now(),
@@ -1525,12 +1592,22 @@ export async function startStudioMcpBroker(
       return toolError("The script change was declined or the review timed out.", reviewMetadata);
     }
 
-    const current = await readSource();
-    if (current !== before) {
-      return toolError(
-        "The script changed after review. No edit was applied; create a fresh preview.",
-        reviewMetadata,
-      );
+    if (createNew) {
+      const destination = await inspectDestination();
+      if (destination !== "target_missing") {
+        return toolError(
+          "The script destination changed after review. No script was created; inspect the path and preview again.",
+          reviewMetadata,
+        );
+      }
+    } else {
+      const current = await readSource();
+      if (current !== before) {
+        return toolError(
+          "The script changed after review. No edit was applied; create a fresh preview.",
+          reviewMetadata,
+        );
+      }
     }
     if (workflowPlans.get(studioId) !== plan) {
       return toolError(
@@ -1553,21 +1630,42 @@ export async function startStudioMcpBroker(
       );
     }
     const pathExpression = `{${segments.map(luauString).join(", ")}}`;
-    const code = [
-      "local target = game",
-      `for _, name in ipairs(${pathExpression}) do`,
-      "  local match = nil",
-      "  for _, child in ipairs(target:GetChildren()) do",
-      '    if child.Name == name then if match then error("Script path is ambiguous") end; match = child end',
-      "  end",
-      '  if not match then error("Script target no longer exists") end',
-      "  target = match",
-      "end",
-      'if not target:IsA("LuaSourceContainer") then error("Target is no longer a script") end',
-      `if target.Source ~= ${luauString(before)} then error("Script changed after review") end`,
-      `target.Source = ${luauString(newSource)}`,
-      'return "Script source updated"',
-    ].join("\n");
+    const code = createNew
+      ? [
+          "local parent = game",
+          `for _, name in ipairs({${segments.slice(0, -1).map(luauString).join(", ")}}) do`,
+          "  local match = nil",
+          "  for _, child in ipairs(parent:GetChildren()) do",
+          '    if child.Name == name then if match then error("Script parent path is ambiguous") end; match = child end',
+          "  end",
+          '  if not match then error("Script parent no longer exists") end',
+          "  parent = match",
+          "end",
+          `local targetName = ${luauString(segments[segments.length - 1] ?? "")}`,
+          "for _, child in ipairs(parent:GetChildren()) do",
+          '  if child.Name == targetName then error("Script destination already exists") end',
+          "end",
+          `local target = Instance.new(${luauString(acceptedScriptClass ?? "Script")})`,
+          "target.Name = targetName",
+          `target.Source = ${luauString(newSource)}`,
+          "target.Parent = parent",
+          'return "Script created"',
+        ].join("\n")
+      : [
+          "local target = game",
+          `for _, name in ipairs(${pathExpression}) do`,
+          "  local match = nil",
+          "  for _, child in ipairs(target:GetChildren()) do",
+          '    if child.Name == name then if match then error("Script path is ambiguous") end; match = child end',
+          "  end",
+          '  if not match then error("Script target no longer exists") end',
+          "  target = match",
+          "end",
+          'if not target:IsA("LuaSourceContainer") then error("Target is no longer a script") end',
+          `if target.Source ~= ${luauString(before)} then error("Script changed after review") end`,
+          `target.Source = ${luauString(newSource)}`,
+          'return "Script source updated"',
+        ].join("\n");
     const applied = await toolExecutor.callTool(executeTool.name, {
       studio_id: studioId,
       datamodel_type: "Edit",
@@ -1586,20 +1684,22 @@ export async function startStudioMcpBroker(
         reviewMetadata,
       );
     }
-    const changeId = randomUUID();
-    scriptChanges.set(changeId, { id: changeId, studioId, path, before, after: newSource });
-    while (scriptChanges.size > MAX_TIMELINE_SNAPSHOTS) {
-      const oldestId = scriptChanges.keys().next().value;
-      if (typeof oldestId !== "string") break;
-      scriptChanges.delete(oldestId);
+    const changeId = createNew ? null : randomUUID();
+    if (changeId) {
+      scriptChanges.set(changeId, { id: changeId, studioId, path, before, after: newSource });
+      while (scriptChanges.size > MAX_TIMELINE_SNAPSHOTS) {
+        const oldestId = scriptChanges.keys().next().value;
+        if (typeof oldestId !== "string") break;
+        scriptChanges.delete(oldestId);
+      }
     }
     return toolJson(
       {
-        status: "applied_and_verified",
+        status: createNew ? "created_and_verified" : "applied_and_verified",
         studioId,
         path,
-        rollbackId: changeId,
-        rollbackAvailable: true,
+        ...(changeId ? { rollbackId: changeId } : {}),
+        rollbackAvailable: changeId !== null,
         verifiedSourceLength: newSource.length,
         requiredChecks: plan.requiredChecks,
         review: reviewReceipt,
@@ -1607,11 +1707,14 @@ export async function startStudioMcpBroker(
       },
       {
         bloxbotTimeline: {
-          id: changeId,
-          action: "modified",
+          ...(changeId ? { id: changeId } : {}),
+          action,
           path,
           timestamp: Date.now(),
-          rollbackAvailable: true,
+          rollbackAvailable: changeId !== null,
+          ...(createNew
+            ? { rollbackReason: "New script creation is not safely reversible from the timeline." }
+            : {}),
         },
         ...reviewMetadata,
       },

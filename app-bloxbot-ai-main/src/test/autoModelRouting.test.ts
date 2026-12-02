@@ -36,6 +36,27 @@ const providers: ProviderListResponse = {
           headers: {},
           release_date: "",
         },
+        fast: {
+          id: "fast",
+          providerID: "provider-a",
+          api: { id: "fast", url: "", npm: "" },
+          name: "Fast model",
+          capabilities: {
+            temperature: true,
+            reasoning: false,
+            attachment: false,
+            toolcall: true,
+            input: { text: true, image: false, audio: false, video: false, pdf: false },
+            output: { text: true, image: false, audio: false, video: false, pdf: false },
+            interleaved: false,
+          },
+          cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+          limit: { context: 128_000, output: 16_000 },
+          status: "active",
+          options: {},
+          headers: {},
+          release_date: "",
+        },
         deprecated: {
           id: "deprecated",
           providerID: "provider-a",
@@ -97,8 +118,15 @@ const providers: ProviderListResponse = {
 describe("automatic model routing", () => {
   it("uses only connected active models with required tools and media support", () => {
     expect(rankAutoModels(providers, "Build a game", false).map((model) => model.modelID))
-      .toEqual(["text"]);
+      .toEqual(["text", "fast"]);
     expect(rankAutoModels(providers, "Describe this", true)).toEqual([]);
+  });
+
+  it("prioritizes reasoning models for short quantitative prompts", () => {
+    expect(rankAutoModels(providers, "Calculate the dimensions", false).map((model) => model.modelID))
+      .toEqual(["text", "fast"]);
+    expect(rankAutoModels(providers, "Quick summary", false).map((model) => model.modelID))
+      .toEqual(["fast", "text"]);
   });
 
   it("does not fail over while work is running or after output/tool activity", () => {
